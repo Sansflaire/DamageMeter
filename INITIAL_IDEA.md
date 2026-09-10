@@ -1,6 +1,6 @@
 # DamageMeter — Initial Design Brief
 
-Author: Trist (Sansflaire)
+Author: Sansflaire (Sansflaire)
 Date: 2026-03-19
 Status: Captured from initial user conversation
 

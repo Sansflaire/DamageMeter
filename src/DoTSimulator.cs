@@ -50,7 +50,7 @@ public sealed class DoTSimulator
         double DotPotency,
         long   DurationMs);
 
-    // Trist plays BRD; populate his job first, then expand. Iron Jaws (3559)
+    // Sansflaire plays BRD; populate his job first, then expand. Iron Jaws (3559)
     // is the refresh action — it has no init-hit damage of its own to use as
     // a baseline, but it carries the baselines we already cached on the prior
     // Stormbite / Caustic Bite applications, so we just bump the schedule
