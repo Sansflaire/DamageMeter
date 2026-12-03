@@ -25,6 +25,9 @@ namespace DamageMeter;
 ///   GET /history/{id}                     → one stored session, full detail + combatants
 ///   GET /history/{id}/combatants          → combatants from a stored session, ordered by damage dealt
 ///   GET /history/{id}/combatant/{eId}     → one combatant from a stored session, with ability breakdowns
+///   GET /history/{id}/deaths              → death recaps from a stored session
+///   GET /session/deaths                   → death recaps from the active session
+///   GET /debug/ticks                      → DoT/HoT tick hook state + recent ActorControl traffic
 ///   GET /config                           → all configuration values + per-meter bar colors
 ///   GET /get/all                          → alias for /config (matches FFXIV-TV convention)
 ///
@@ -98,7 +101,10 @@ internal sealed class StatusApi : IDisposable
 
     private void Handle(HttpListenerContext ctx)
     {
-        var path = ctx.Request.Url?.AbsolutePath.TrimEnd('/').ToLowerInvariant() ?? "";
+        // Route on a lowercased copy, but keep the original casing for
+        // parameter segments — session ids are case-sensitive (BROKEN.md #5).
+        var rawPath = ctx.Request.Url?.AbsolutePath.TrimEnd('/') ?? "";
+        var path    = rawPath.ToLowerInvariant();
 
         // PNG image endpoint — handled separately (binary response)
         if (path == "/meter/image")
@@ -113,7 +119,7 @@ internal sealed class StatusApi : IDisposable
 
         if      (path.StartsWith("/set/"))     json = HandleSet(path, ctx.Request.Url);
         else if (path.StartsWith("/action/"))  json = HandleAction(path, ctx.Request.Url);
-        else if (path.StartsWith("/history/")) json = HandleHistory(path);
+        else if (path.StartsWith("/history/")) json = HandleHistory(rawPath);
         else if (path.StartsWith("/session/")) json = HandleSession(path);
         else
             json = path switch
@@ -123,6 +129,7 @@ internal sealed class StatusApi : IDisposable
                 "/session"                     => BuildActiveSession(),
                 "/history"                     => BuildHistory(),
                 "/config" or "/get/all" or "/get" => BuildConfig(),
+                "/debug/ticks"                 => Tracker.TickDiagnostics.ToJson(Tracker.TickHookError),
                 _                              => null,
             };
 
@@ -136,6 +143,11 @@ internal sealed class StatusApi : IDisposable
     {
         if (path == "/session/combatants") return BuildActiveSessionCombatants();
         if (path == "/session/summary")    return BuildActiveSessionSummary();
+        if (path == "/session/deaths")
+        {
+            var a = Tracker.ActiveSession;
+            return a == null ? "{\"active\":false}" : BuildDeaths(a);
+        }
 
         // /session/combatant/{entityId}
         var parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -151,13 +163,14 @@ internal sealed class StatusApi : IDisposable
 
     // ── /history sub-routes ───────────────────────────────────────────────────
 
-    private string? HandleHistory(string path)
+    private string? HandleHistory(string rawPath)
     {
+        var path = rawPath.ToLowerInvariant();
         if (path == "/history/temp")  return BuildHistoryTemp();
         if (path == "/history/saved") return BuildHistorySaved();
 
         // /history/{id}  or  /history/{id}/combatants  or  /history/{id}/combatant/{entityId}
-        var parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var parts = rawPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
         // parts: [0]="history", [1]=sessionId, [2]?="combatants"/"combatant", [3]?=entityId
         if (parts.Length < 2) return null;
 
@@ -165,8 +178,10 @@ internal sealed class StatusApi : IDisposable
         if (session == null) return "{\"error\":\"session not found\"}";
 
         if (parts.Length == 2) return BuildSessionDetail(session);
-        if (parts.Length == 3 && parts[2] == "combatants") return BuildSessionCombatants(session);
-        if (parts.Length == 4 && parts[2] == "combatant" && uint.TryParse(parts[3], out uint eid2))
+        var sub = parts.Length >= 3 ? parts[2].ToLowerInvariant() : "";
+        if (parts.Length == 3 && sub == "combatants") return BuildSessionCombatants(session);
+        if (parts.Length == 3 && sub == "deaths")     return BuildDeaths(session);
+        if (parts.Length == 4 && sub == "combatant" && uint.TryParse(parts[3], out uint eid2))
             return BuildCombatantDetail(session, eid2);
 
         return null;
@@ -370,6 +385,10 @@ internal sealed class StatusApi : IDisposable
           "formattedDuration": {{Q(s.FormattedDuration)}},
           "isActive": {{B(s.IsActive)}},
           "isSaved": {{B(s.IsSaved)}},
+          "isSummary": {{B(s.IsSummary)}},
+          "pullCount": {{s.PullCount}},
+          "isWipe": {{B(s.IsWipe)}},
+          "deathCount": {{s.Deaths.Count}},
           "combatantCount": {{s.Combatants.Count}}
         }
         """;
@@ -393,6 +412,10 @@ internal sealed class StatusApi : IDisposable
           "formattedDuration": {{Q(s.FormattedDuration)}},
           "isActive": {{B(s.IsActive)}},
           "isSaved": {{B(s.IsSaved)}},
+          "isSummary": {{B(s.IsSummary)}},
+          "pullCount": {{s.PullCount}},
+          "isWipe": {{B(s.IsWipe)}},
+          "deathCount": {{s.Deaths.Count}},
           "combatantCount": {{s.Combatants.Count}},
           "totals": [{{totals}}],
           "combatants": [{{combatants}}]
@@ -453,6 +476,7 @@ internal sealed class StatusApi : IDisposable
           "totalOverhealingDone": {{c.TotalOverhealingDone}},
           "totalDamageTaken": {{c.TotalDamageTaken}},
           "totalAvoidableDamageTaken": {{c.TotalAvoidableDamageTaken}},
+          "deaths": {{c.Deaths}},
           "dps": {{c.GetDps(dur).ToString("F2", CultureInfo.InvariantCulture)}},
           "hps": {{c.GetHps(dur).ToString("F2", CultureInfo.InvariantCulture)}},
           "damageByAbility": [{{damageAbilities}}],
@@ -478,6 +502,7 @@ internal sealed class StatusApi : IDisposable
           "totalOverhealingDone": {{c.TotalOverhealingDone}},
           "totalDamageTaken": {{c.TotalDamageTaken}},
           "totalAvoidableDamageTaken": {{c.TotalAvoidableDamageTaken}},
+          "deaths": {{c.Deaths}},
           "dps": {{c.GetDps(dur).ToString("F2", CultureInfo.InvariantCulture)}},
           "hps": {{c.GetHps(dur).ToString("F2", CultureInfo.InvariantCulture)}}
         }
@@ -496,9 +521,28 @@ internal sealed class StatusApi : IDisposable
           "average": {{a.Average.ToString("F1", CultureInfo.InvariantCulture)}},
           "minHit": {{a.MinHit}},
           "maxHit": {{a.MaxHit}},
+          "crits": {{a.Crits}},
+          "directHits": {{a.DirectHits}},
+          "critPercent": {{a.CritPercent.ToString("F1", CultureInfo.InvariantCulture)}},
+          "directHitPercent": {{a.DirectHitPercent.ToString("F1", CultureInfo.InvariantCulture)}},
+          "isTick": {{B(a.IsTick)}},
           "overhealPercent": {{a.OverhealPercent.ToString("F1", CultureInfo.InvariantCulture)}}
         }
         """;
+    }
+
+    private static string BuildDeaths(CombatSession s)
+    {
+        var deaths = string.Join(",", s.Deaths.Select(d =>
+        {
+            var events = string.Join(",", d.Events.Select(e =>
+                $"{{\"secondsBefore\":{e.SecondsBefore.ToString("F2", CultureInfo.InvariantCulture)}," +
+                $"\"source\":{Q(e.Source)},\"ability\":{Q(e.Ability)},\"amount\":{e.Amount}," +
+                $"\"heal\":{B(e.Heal)},\"crit\":{B(e.Crit)},\"hpPercent\":{e.HpPercent}}}"));
+            return $"{{\"tickMs\":{d.TickMs},\"entityId\":{d.EntityId},\"name\":{Q(d.Name)}," +
+                   $"\"classJobId\":{d.ClassJobId},\"killer\":{Q(d.Killer)},\"events\":[{events}]}}";
+        }));
+        return $"{{\"sessionId\":{Q(s.Id)},\"count\":{s.Deaths.Count},\"deaths\":[{deaths}]}}";
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -507,7 +551,9 @@ internal sealed class StatusApi : IDisposable
     {
         var store = Tracker.Store;
         return store.TempSessions.FirstOrDefault(s => s.Id == id)
-            ?? store.SavedSessions.FirstOrDefault(s => s.Id == id);
+            ?? store.SavedSessions.FirstOrDefault(s => s.Id == id)
+            ?? store.TempSessions.FirstOrDefault(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase))
+            ?? store.SavedSessions.FirstOrDefault(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase));
     }
 
     private void Save() => _plugin.SaveConfig();

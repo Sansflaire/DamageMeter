@@ -258,3 +258,48 @@ The plugin folder had `SkiaSharp.dll` but no `libSkiaSharp.dll` anywhere, so
   the plugin will refuse to load with the constructor-invocation error above.
 - If a future build target adds a new SkiaSharp-adjacent native (e.g. HarfBuzz
   for text shaping), copy it the same way — the failure mode is identical.
+
+---
+
+## 9. Claimed "Dalamud can't see DoT tick packets" — built a simulator instead of reading them
+
+**Date:** claim written into `DoTSimulator.cs` 2026-06 (shipped in 0.2.8),
+found 2026-12-03 while comparing against the EorzeaCore damage meter.
+
+**What:** The `DoTSimulator.cs` header said ACT reads DoT ticks from network
+packets and "Dalamud doesn't expose that path." On that basis the plugin
+*invented* DoT damage: it scheduled fake 3 s ticks from the local player's
+initial hit and rolled crits with a random number generator. Consequences:
+party members' DoTs were never counted at all, HoTs were never counted except
+through the FlyText path BROKEN #6 had already condemned, ground effects
+(Salted Earth, Doton, Asylum) were missing, and even the local player's DoT
+totals were estimates that moved between identical pulls.
+
+**Why:** I never checked. `FFXIVClientStructs.FFXIV.Client.Network.PacketDispatcher.HandleActorControlPacket`
+has a signature address and a delegate in the very ClientStructs decompile
+that sits in this repo (`FFXIVClientStructs_decompiled/.../PacketDispatcher.cs`).
+Every DoT/HoT tick the server sends arrives through it as ActorControl
+category `0x605` (DoT) / `0x604` (HoT): `arg1` = status id (0 when the server
+combined several DoTs into one tick), `arg2` = amount, `arg3` = source entity.
+ACT's line-24 `DoTHoT` events are this packet. I reasoned from "ACT uses
+Machina" to "a plugin can't", which is exactly the "assume when you must
+know" failure.
+
+**Nearly repeated it the same day:** my first draft of the fix copied
+EorzeaCore's layout (category `0x17`, `arg2` = 3/4, `arg3` amount, `arg4`
+source) because "a shipping plugin uses it." That is Sapphire's old
+`HPFloatingText` layout. Machina/ACT and the NativeMeters plugin both use
+`0x604/0x605` with the layout above — two independent current parsers
+agreeing beat one competitor's binary. A competitor shipping something is
+not proof it works.
+
+**Rule going forward:**
+- **Before writing "X can't be done from Dalamud", grep the ClientStructs
+  decompile for the function that handles X.** The game client has to process
+  every packet it renders; there is almost always a hookable handler.
+- **Never fabricate combat numbers when the real ones exist.** A simulator
+  is only acceptable for *splitting* a real, combined server value between
+  candidates — the total must always equal what the server sent.
+- When a competitor plugin shows a capability we "can't" have, decompile it
+  before arguing it's impossible — and then cross-check its details against
+  at least one other independent source before copying them.

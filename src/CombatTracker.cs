@@ -3,18 +3,20 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Text;
 
 using Dalamud.Game.ClientState.Conditions;
+using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Game.ClientState.Objects.Types;
-using Dalamud.Game.Gui.FlyText;
-using Dalamud.Game.Text.SeStringHandling;
+using Dalamud.Game.DutyState;
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
+using FFXIVClientStructs.FFXIV.Client.Network;
 
 using Newtonsoft.Json;
 
@@ -22,9 +24,10 @@ namespace DamageMeter;
 
 /// <summary>
 /// Core combat-tracking service.
-/// Hooks ReceiveActionEffect to capture damage/healing events, manages session
-/// lifecycle, categorises combatants (party / friendly / enemy), and tracks
-/// per-ability breakdowns for the detail popup.
+/// Hooks ReceiveActionEffect (direct hits and heals) and HandleActorControlPacket
+/// (the server's real DoT/HoT ticks), manages session lifecycle, categorises
+/// combatants (party / friendly / enemy), tracks per-ability breakdowns and
+/// records party deaths with a short recap of what led to each one.
 /// </summary>
 public sealed class CombatTracker : IDisposable
 {
@@ -45,13 +48,19 @@ public sealed class CombatTracker : IDisposable
     //   [7] Value high byte┘  ushort at offset 6
     //
     // Extended damage formula: damage = Value + ((Param4 & 0x40) != 0 ? Param3 * 65536 : 0).
+    //
+    // SourceEntry (Param4 & 0x80): the effect lands on the CASTER, not the target.
+    //   Damage + SourceEntry = the target retaliated (Vengeance-style reflect):
+    //                          dealt BY the target TO the caster.
+    //   Heal   + SourceEntry = the caster healed itself off the action
+    //                          (Holy Spirit, Bloodwhetting, …): healer and
+    //                          recipient are both the caster.
 
     private const int EffectSize       = 8;
     private const int EffectsPerTarget = 8;
 
     // EffectKind byte values are authoritative from FFXIVClientStructs / Ravahn / perchbirdd.
-    // The previous values for BlockedDamage/ParriedDamage/Invulnerable/Heal were off by 1+,
-    // and "OtherDamage = 11" was actually MpGain — see RESEARCH.md §1.5.
+    // See RESEARCH.md §1.5 and BROKEN.md #4 for the history of this table.
     private enum EffectKind : byte
     {
         Nothing                   = 0,
@@ -67,11 +76,6 @@ public sealed class CombatTracker : IDisposable
         MpGain                    = 11,
         TpLoss                    = 12,
         TpGain                    = 13,
-        // 14/15/16 corrected from prior off-by-one (had 14=GpGain, 15=Target,
-        // 16=Source). Ground-truthed against FFXIV_ACT_Plugin's EffectEntryType
-        // and confirmed live: pressing Caustic Bite at lv80 emitted a slot-1
-        // entry with kind=14 and val=1200 (the Caustic Bite status id), which
-        // can only be ApplyStatusEffectTarget. Bards have no GP gauge.
         ApplyStatusEffectTarget   = 14,
         ApplyStatusEffectSource   = 15,
         RecoveredFromStatusEffect = 16,
@@ -94,16 +98,46 @@ public sealed class CombatTracker : IDisposable
 
     private Hook<ReceiveActionEffectDelegate>? _hook;
 
+    // ── ActorControl hook (real DoT / HoT ticks, deaths) ──────────────────────
+    //
+    // Every periodic tick the server applies arrives as an ActorControl packet
+    // on the TARGET entity:
+    //   category 0x605 = DoT tick, 0x604 = HoT tick
+    //   arg1 = status id (0 = the server summed several DoTs/HoTs into one tick)
+    //   arg2 = amount
+    //   arg3 = source entity id
+    // Layout confirmed by two independent current parsers that agree:
+    // Machina's Server_ActorControlCategory (HoT = 1540, DoT = 1541) feeding
+    // ACT's line-24 "DoTHoT" events (param1 buff, param2 amount, param3 source),
+    // and the NativeMeters Dalamud plugin hooking this same client function.
+    // The EorzeaCore meter reads category 0x17 with arg2 = 3/4 instead — that
+    // is the old Sapphire-era HPFloatingText layout; see RESEARCH.md §1.7.
+    // Category 0x6 is a death notice for entityId.
+    // BROKEN.md #9 covers why the plugin spent months simulating ticks instead.
+    private delegate void ActorControlDelegate(
+        uint entityId, uint category,
+        uint arg1, uint arg2, uint arg3, uint arg4,
+        uint arg5, uint arg6, uint arg7, uint arg8,
+        ulong targetId, byte isRecorded);
+
+    private Hook<ActorControlDelegate>? _actorControlHook;
+    private const uint ActorControlDeath = 0x6;
+    private const uint ActorControlHoT   = 0x604;
+    private const uint ActorControlDoT   = 0x605;
+
+    /// Null when the ActorControl hook installed; otherwise why it didn't.
+    public string? TickHookError { get; private set; }
+
     // ── UseAction hook (captures every button press by anyone, including local) ─
     private unsafe delegate bool UseActionDelegate(
-        FFXIVClientStructs.FFXIV.Client.Game.ActionManager* thisPtr,
-        FFXIVClientStructs.FFXIV.Client.Game.ActionType     actionType,
-        uint                                                actionId,
-        ulong                                               targetId,
-        uint                                                extraParam,
-        FFXIVClientStructs.FFXIV.Client.Game.ActionManager.UseActionMode mode,
-        uint                                                comboRouteId,
-        bool*                                               outOptAreaTargeted);
+        ActionManager*                  thisPtr,
+        ActionType                      actionType,
+        uint                            actionId,
+        ulong                           targetId,
+        uint                            extraParam,
+        ActionManager.UseActionMode     mode,
+        uint                            comboRouteId,
+        bool*                           outOptAreaTargeted);
 
     private Hook<UseActionDelegate>? _useActionHook;
 
@@ -115,28 +149,32 @@ public sealed class CombatTracker : IDisposable
     private readonly IFramework   _framework;
     private readonly IDataManager _dataManager;
     private readonly IPartyList   _partyList;
-    private readonly IFlyTextGui  _flyTextGui;
     private readonly IChatGui     _chatGui;
+    private readonly IDutyState   _dutyState;
 
     // ── State ─────────────────────────────────────────────────────────────────
-    private bool          _wasInCombat;
     private readonly Configuration _config;
     private readonly string        _storePath;
     private readonly CombatLog     _combatLog;
+    private readonly StatusTicks   _statusTicks;
 
     // Instance summary tracking: record time when we enter a new zone so we can
     // collect all sessions recorded there and merge them on zone exit.
     private DateTime _instanceEnterTime = DateTime.UtcNow;
 
-    // Action name cache: looked up from Lumina on first encounter
+    // Lumina name caches
     private readonly Dictionary<uint, string> _actionNames = new();
+    private readonly Dictionary<uint, string> _itemNames   = new();
 
-    // ── DoT/HoT FlyText pseudo-ability IDs ────────────────────────────────────
-    // Real game action IDs are < 0x40000 (262144). We use sentinels above that to
-    // avoid colliding with any real action. Both buckets aggregate all tick damage
-    // from the FlyText hook into one entry per combatant.
-    private const uint DotPseudoActionId = 0xFFFF_FFFE;
-    private const uint HotPseudoActionId = 0xFFFF_FFFD;
+    // ── Ability id namespaces ─────────────────────────────────────────────────
+    // Real action ids are < 0x40000. Everything that isn't a plain action gets
+    // its own high range so it can never collide with one in a per-ability map.
+    private const uint StatusAbilityBase    = 0x2000_0000; // + status id — DoT/HoT tick rows
+    private const uint ItemAbilityBase      = 0x4000_0000; // + item id   — potions, etc.
+    private const uint RetaliationAbilityId = 0xFFFF_FFF0; // reflected damage (SourceEntry)
+
+    // Header.ActionType for an item use (ActionType.Item in ClientStructs).
+    private const byte HeaderActionTypeItem = 2;
 
     // ── Limit Break pseudo-combatant ──────────────────────────────────────────
     // Limit Break actions (ActionCategory == 8 in Lumina) are attributed to a
@@ -148,85 +186,47 @@ public sealed class CombatTracker : IDisposable
     // Action ID → IsLimitBreak cache; Lumina lookup is too expensive to do per hit.
     private readonly Dictionary<uint, bool> _limitBreakCache = new();
 
-    // Action ID → IsAutoAttack cache. ActionCategory.RowId == 1 in Lumina = AutoAttack.
-    private readonly Dictionary<uint, bool> _autoAttackCache = new();
-
-    // ── Pet/Owner sentinel ─────────────────────────────────────────────────────
-    // FFXIV uses 0xE0000000 as the "no owner" / "no target" sentinel. Any other
-    // non-zero OwnerId on a Character* points at the entity that owns the pet
-    // (Esteem → DRK player, Bahamut → SMN, Eos → SCH, etc.).
+    // FFXIV uses 0xE0000000 as the "no owner" / "no target" / "no source" sentinel.
     private const uint NoOwnerSentinel = 0xE0000000;
 
-    // ── FlyText/ActionEffect dedup buffer ─────────────────────────────────────
-    // FlyText AutoAttackOrDot{*} fires for two things only: auto-attacks AND
-    // DoT ticks. Auto-attacks also fire ActionEffectHandler.Receive (we see
-    // them through the hook); DoT ticks don't. So if we record every recent
-    // *auto-attack* ActionEffect value, any matching FlyText is the auto-attack's
-    // own flytext (skip), and any unmatched FlyText is a DoT tick (credit local).
-    //
-    // CRITICAL: we ONLY push values from ActionCategory == 1 (auto-attack) hits.
-    // Pre-fix this buffer was polluted with direct-ability values (Burst Shot,
-    // AoEs, etc.) which fire `Damage*` FlyText that the plugin doesn't consume —
-    // those entries sat in the buffer for the full window and ate real DoT ticks
-    // whose value happened to collide. Bard DoTs were under-counted ~97% as a
-    // result. With the buffer limited to auto-attacks, collisions are rare.
-    //
-    // The buffer is List<(long,long)> instead of Queue<T> so arbitrary entries
-    // can be removed on match (not just FIFO).
-    // 350ms was the original guess; the 0.2.10 combat log shows FlyText for
-    // auto-attacks consistently arriving 600–1000 ms after the ActionEffect
-    // (the game queues damage flytexts to avoid visual overlap on screen). At
-    // 350 ms most of them never dedup, so Shot/Burst Shot/enemy AA values were
-    // being credited as DoT ticks — exactly the inflation the user reported.
-    // 2000 ms is comfortably above observed maxes while still narrower than
-    // the slowest auto-attack cadence so buffer collision risk stays low.
-    private const long DedupWindowMs = 2000;
-    private readonly List<(long Value, long TickMs)> _recentDamageHits = new();
-    private readonly List<(long Value, long TickMs)> _recentHealHits   = new();
+    // BattleNpcSubKind values (Dalamud ships the enum undocumented).
+    private const int NpcKindPet            = 2;
+    private const int NpcKindChocobo        = 3;
+    private const int NpcKindNpcPartyMember = 9; // Duty Support / Trust
 
-    // ── Active DoTs applied by the local player ───────────────────────────────
-    // We can't tell from a FlyText event which target tick'd or which DoT it
-    // came from. But when ProcessEffects sees EffectKind.ApplyStatusEffectTarget
-    // (kind 14) with caster=local, we know the user just applied a status to
-    // an enemy. Track those and attribute unmatched DoT FlyTexts to the active
-    // DoT whose last tick is the most overdue. Multi-DoT bards (Stormbite +
-    // Caustic Bite) then see ticks split between the two action names instead
-    // of dumped into one generic "Damage over Time" bucket.
-    private sealed class ActiveDot
+    // ── Fight-end detection ───────────────────────────────────────────────────
+    // A pull ends when nobody in the party has been in combat for this long.
+    // The local InCombat flag alone dropped mid-pull whenever the local player
+    // died, splitting one fight into two sessions.
+    private const double OutOfCombatGraceSeconds = 2.5;
+    // Hard stop when the local player is out of combat and nothing has
+    // happened for this long, even if a party member's flag is stuck.
+    private const double IdleTimeoutSeconds = 30.0;
+    private DateTime  _lastActivityUtc;
+    private DateTime? _outOfCombatSinceUtc;
+
+    // ── Combined-tick split ───────────────────────────────────────────────────
+    // Per-source damage per potency point, learned from ticks whose source and
+    // status are unambiguous. Weights a combined tick so a stronger player's
+    // DoT takes a bigger share than the raw potency ratio alone would give.
+    private readonly Dictionary<uint, double> _tickStrength = new();
+
+    // ── Death recap ───────────────────────────────────────────────────────────
+    private const int    RecapEventsKept   = 16;
+    private const double RecapWindowSeconds = 12.0;
+    private sealed class RecapEntry
     {
-        public uint   TargetId;
-        public uint   ActionId;
-        public string ActionName = "";
-        public long   AppliedAtMs;
-        public long   LastTickAtMs;
-        public long   ExpiresAtMs;
+        public DateTime Time;
+        public string   Source  = "";
+        public string   Ability = "";
+        public long     Amount;
+        public bool     Heal;
+        public bool     Crit;
+        public int      HpPercent;
     }
-    private readonly List<ActiveDot> _activeDots = new();
-    // Most DoT-applying actions in the game last 30s, 45s, or 60s. We don't
-    // know the exact duration per status without a Lumina Status-sheet lookup
-    // (TODO), so a generous 60s window is the default — overestimates expiry
-    // for short DoTs but never under-credits a still-running tick.
-    private const long DefaultDotDurationMs = 60_000;
-
-    // ── Network-free DoT simulator (replaces FlyText fallback) ────────────────
-    private readonly DoTSimulator _dotSim;
-    // Caches the local player's crit/DH rate so the simulator can roll per-tick
-    // crits without re-reading every frame. Re-sampled on each ApplyStatus
-    // event from the latest local-cast direct hit (simplest stat snapshot).
-    // For BRD at level 80 typical values are ~25% / ~25%; defaults until we
-    // see any local crit/DH telemetry.
-    private double _localCritRate = 0.25;
-    private double _localDhRate   = 0.25;
-    private int    _localCritHits, _localTotalHits;
-    private int    _localDhHits;
-
-    // Per-packet "remember the initial-hit value" registers. Reset at the top
-    // of every ProcessEffects call. Lets the ApplyStatusEffectTarget handler
-    // see what the same-packet Damage entry rolled, even though they're
-    // separate iterations in the effect loop.
-    private long _packetInitDamage;
-    private bool _packetInitCrit;
-    private bool _packetInitDh;
+    private readonly Dictionary<uint, Queue<RecapEntry>> _recap     = new();
+    private readonly Dictionary<uint, bool>              _deadState = new();
+    private long _nextDeathPollMs;
 
     public CombatSession? ActiveSession { get; private set; }
     public SessionStore   Store         { get; private set; } = new();
@@ -244,8 +244,8 @@ public sealed class CombatTracker : IDisposable
         IFramework           framework,
         IDataManager         dataManager,
         IPartyList           partyList,
-        IFlyTextGui          flyTextGui,
         IChatGui             chatGui,
+        IDutyState           dutyState,
         Configuration        config,
         string               configDir)
     {
@@ -256,12 +256,12 @@ public sealed class CombatTracker : IDisposable
         _framework   = framework;
         _dataManager = dataManager;
         _partyList   = partyList;
-        _flyTextGui  = flyTextGui;
         _chatGui     = chatGui;
+        _dutyState   = dutyState;
         _config      = config;
         _storePath   = Path.Combine(configDir, "sessions.json");
         _combatLog   = new CombatLog(configDir);
-        _dotSim      = new DoTSimulator(log);
+        _statusTicks = new StatusTicks(dataManager, log);
 
         LoadStore();
 
@@ -274,7 +274,7 @@ public sealed class CombatTracker : IDisposable
 
             try
             {
-                var useAddr = FFXIVClientStructs.FFXIV.Client.Game.ActionManager.Addresses.UseAction.Value;
+                var useAddr = ActionManager.Addresses.UseAction.Value;
                 _useActionHook = gameInterop.HookFromAddress<UseActionDelegate>(
                     (nint)useAddr, OnUseAction);
                 _useActionHook.Enable();
@@ -285,83 +285,107 @@ public sealed class CombatTracker : IDisposable
             }
         }
 
+        try
+        {
+            var acAddr = PacketDispatcher.Addresses.HandleActorControlPacket.Value;
+            if (acAddr == 0)
+            {
+                TickHookError = "HandleActorControlPacket signature not found (game update?)";
+            }
+            else
+            {
+                _actorControlHook = gameInterop.HookFromAddress<ActorControlDelegate>(
+                    (nint)acAddr, OnActorControl);
+                _actorControlHook.Enable();
+            }
+        }
+        catch (Exception ex)
+        {
+            TickHookError = ex.Message;
+        }
+        if (TickHookError != null)
+            _log.Warning($"DamageMeter: DoT/HoT tick hook unavailable — {TickHookError}");
+
         _framework.Update             += OnFrameworkUpdate;
         _clientState.TerritoryChanged += OnTerritoryChanged;
-        _flyTextGui.FlyTextCreated    += OnFlyTextCreated;
         _chatGui.ChatMessage          += OnChatMessage;
         _chatGui.LogMessage           += OnLogMessage;
+        _dutyState.DutyWiped          += OnDutyWiped;
         _log.Info("DamageMeter: CombatTracker initialized.");
     }
 
     // ── Framework tick ────────────────────────────────────────────────────────
     private void OnFrameworkUpdate(IFramework fw)
     {
-        var inCombat = _condition[ConditionFlag.InCombat];
-        if (inCombat && !_wasInCombat) StartSession();
-        if (!inCombat && _wasInCombat) EndSession();
-        _wasInCombat = inCombat;
+        var now           = DateTime.UtcNow;
+        var localInCombat = _condition[ConditionFlag.InCombat];
 
-        // Drain any DoT ticks that have come due. Each tick is credited to the
-        // local player's combatant under "{DotName} (DoT)" via a pseudo-action
-        // id (real-action id with the high bit set) so initial-hit rows and
-        // tick rows stay separate in the meter.
-        if (ActiveSession != null)
-        {
-            var tickMs = (long)(DateTime.UtcNow - ActiveSession.StartTime).TotalMilliseconds;
-            var ticks  = _dotSim.AdvanceTo(tickMs);
-            if (ticks.Count > 0)
-                DrainSimulatorTicks(ticks, tickMs);
-        }
-    }
+        if (localInCombat && ActiveSession == null && !IsLoading())
+            StartSession();
 
-    private const uint DotPseudoActionMask = 0x8000_0000u;
-
-    private void DrainSimulatorTicks(
-        List<(DoTSimulator.SimulatedDot Dot, long Value, bool Crit, bool Dh)> ticks,
-        long tickMs)
-    {
         if (ActiveSession == null) return;
-        unsafe
+
+        if (localInCombat || AnyPartyMemberInCombat())
         {
-            var local   = _objectTable.LocalPlayer;
-            var localId = local?.EntityId ?? 0;
-            if (localId == 0) return;
-            var localPtr = (Character*)(local?.Address ?? IntPtr.Zero);
-            var caster   = GetOrCreateCombatant(ActiveSession, localId, localPtr);
-            if (caster == null) return;
-
-            foreach (var t in ticks)
+            _outOfCombatSinceUtc = null;
+        }
+        else
+        {
+            _outOfCombatSinceUtc ??= now;
+            if ((now - _outOfCombatSinceUtc.Value).TotalSeconds >= OutOfCombatGraceSeconds)
             {
-                var pseudoId = t.Dot.ActionId | DotPseudoActionMask;
-                caster.TotalDamageDealt += t.Value;
-                caster.DamageEvents.Add((tickMs, t.Value));
-                RecordAbility(caster.DamageByAbility, pseudoId, t.Dot.DotName, t.Value);
-
-                try
-                {
-                    _combatLog.Write(
-                        "\"e\":\"sim_tick\"," +
-                        "\"aid\":" + t.Dot.ActionId + "," +
-                        "\"name\":\"" + CombatLog.Esc(t.Dot.DotName) + "\"," +
-                        "\"tgt\":" + t.Dot.TargetId + "," +
-                        "\"val\":" + t.Value + "," +
-                        "\"crit\":" + (t.Crit ? "true" : "false") + "," +
-                        "\"dh\":" + (t.Dh ? "true" : "false") + "," +
-                        "\"baseline\":" + t.Dot.TickBaseline.ToString("F2") + "," +
-                        "\"critRate\":" + t.Dot.CritRate.ToString("F3") + "," +
-                        "\"dhRate\":" + t.Dot.DhRate.ToString("F3"));
-                }
-                catch { }
+                EndSession();
+                return;
             }
         }
+
+        if (!localInCombat && (now - _lastActivityUtc).TotalSeconds >= IdleTimeoutSeconds)
+        {
+            EndSession();
+            return;
+        }
+
+        var nowMs = Environment.TickCount64;
+        if (nowMs >= _nextDeathPollMs)
+        {
+            _nextDeathPollMs = nowMs + 200;
+            PollDeaths(now);
+        }
     }
 
-    // ── Territory change → instance summary ───────────────────────────────────
+    private bool AnyPartyMemberInCombat()
+    {
+        foreach (var m in _partyList)
+        {
+            if (m?.GameObject is ICharacter c && (c.StatusFlags & StatusFlags.InCombat) != 0)
+                return true;
+        }
+        return false;
+    }
+
+    private bool IsLoading()
+        => _condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51];
+
+    // ── Territory change → close the pull, then instance summary ──────────────
     private void OnTerritoryChanged(uint newTerritoryId)
     {
+        // A fight can't span zones. Close it before summarising so the last
+        // pull of the instance is included.
+        if (ActiveSession != null) EndSession();
         try   { TryCreateInstanceSummary(); }
         catch (Exception ex) { _log.Error($"DamageMeter: Instance summary error — {ex.Message}"); }
         _instanceEnterTime = DateTime.UtcNow;
+    }
+
+    private void OnDutyWiped(IDutyStateEventArgs args)
+    {
+        try
+        {
+            if (ActiveSession == null) return;
+            ActiveSession.IsWipe = true;
+            EndSession();
+        }
+        catch (Exception ex) { _log.Error($"DamageMeter: wipe handling failed — {ex.Message}"); }
     }
 
     private void TryCreateInstanceSummary()
@@ -387,12 +411,13 @@ public sealed class CombatTracker : IDisposable
 
         var summary = new CombatSession
         {
-            Id        = CombatSession.MakeId(zoneName, startTime) + "_summary",
-            ZoneName  = zoneName,
-            StartTime = startTime,
-            EndTime   = endTime,
-            IsSummary = true,
-            PullCount = pulls.Count,
+            Id            = CombatSession.MakeId(zoneName, startTime) + "_summary",
+            ZoneName      = zoneName,
+            StartTime     = startTime,
+            EndTime       = endTime,
+            IsSummary     = true,
+            PullCount     = pulls.Count,
+            ActiveSeconds = pulls.Sum(p => p.DurationSeconds),
         };
 
         foreach (var pull in pulls)
@@ -418,6 +443,7 @@ public sealed class CombatTracker : IDisposable
                 dst.TotalOverhealingDone      += src.TotalOverhealingDone;
                 dst.TotalDamageTaken          += src.TotalDamageTaken;
                 dst.TotalAvoidableDamageTaken += src.TotalAvoidableDamageTaken;
+                dst.Deaths                    += src.Deaths;
 
                 MergeAbilities(dst.DamageByAbility,      src.DamageByAbility);
                 MergeAbilities(dst.HealingByAbility,     src.HealingByAbility);
@@ -427,6 +453,19 @@ public sealed class CombatTracker : IDisposable
                     dst.DamageEvents.Add((ev.TickMs + offset, ev.Amount));
                 foreach (var ev in src.HealingEvents)
                     dst.HealingEvents.Add((ev.TickMs + offset, ev.Amount));
+            }
+
+            foreach (var d in pull.Deaths)
+            {
+                summary.Deaths.Add(new DeathRecord
+                {
+                    TickMs     = d.TickMs + offset,
+                    EntityId   = d.EntityId,
+                    Name       = d.Name,
+                    ClassJobId = d.ClassJobId,
+                    Killer     = d.Killer,
+                    Events     = d.Events,
+                });
             }
         }
 
@@ -441,12 +480,14 @@ public sealed class CombatTracker : IDisposable
         {
             if (!dst.TryGetValue(id, out var d))
             {
-                d = new AbilityStats { ActionId = id, Name = s.Name };
+                d = new AbilityStats { ActionId = id, Name = s.Name, IsTick = s.IsTick };
                 dst[id] = d;
             }
             d.TotalAmount   += s.TotalAmount;
             d.TotalOverheal += s.TotalOverheal;
             d.Hits          += s.Hits;
+            d.Crits         += s.Crits;
+            d.DirectHits    += s.DirectHits;
             d.MinHit = (d.MinHit == 0) ? s.MinHit
                      : (s.MinHit  == 0) ? d.MinHit
                      : Math.Min(d.MinHit, s.MinHit);
@@ -458,11 +499,13 @@ public sealed class CombatTracker : IDisposable
     private void StartSession()
     {
         if (ActiveSession != null) return;       // guard against double start
-        _activeDots.Clear();                     // fresh DoT tracking per pull
-        _dotSim.Reset();
-        _localCritHits = _localDhHits = _localTotalHits = 0;
+        _recap.Clear();
+        _deadState.Clear();
+        _tickStrength.Clear();
+        _outOfCombatSinceUtc = null;
         var zone    = GetZoneName();
         var now     = DateTime.UtcNow;
+        _lastActivityUtc = now;
         ActiveSession = new CombatSession
         {
             Id        = CombatSession.MakeId(zone, now),
@@ -470,7 +513,7 @@ public sealed class CombatTracker : IDisposable
             StartTime = now,
         };
         // Open per-session JSONL combat log. Lets us replay any fight to
-        // diagnose missing-damage bugs (e.g. Stormbite not showing up).
+        // diagnose missing-damage bugs.
         try
         {
             var local = _objectTable.LocalPlayer;
@@ -491,7 +534,10 @@ public sealed class CombatTracker : IDisposable
     private void EndSession()
     {
         if (ActiveSession == null) return;
-        ActiveSession.EndTime = DateTime.UtcNow;
+        // End at the last thing that happened, not when the grace period ran
+        // out — the trailing out-of-combat seconds would otherwise dilute DPS.
+        var end = _lastActivityUtc > ActiveSession.StartTime ? _lastActivityUtc : DateTime.UtcNow;
+        ActiveSession.EndTime = end;
 
         if (ActiveSession.DurationSeconds >= 3.0 && ActiveSession.Combatants.Count > 0)
         {
@@ -500,8 +546,9 @@ public sealed class CombatTracker : IDisposable
             SaveStore();
         }
 
-        _dotSim.EndSession();
         _combatLog.EndSession();
+        _recap.Clear();
+        _deadState.Clear();
         _log.Info($"DamageMeter: Combat ended — {ActiveSession.Id} ({ActiveSession.FormattedDuration})");
         OnSessionEnded?.Invoke(ActiveSession);
         ActiveSession = null;
@@ -515,18 +562,17 @@ public sealed class CombatTracker : IDisposable
 
     // ── UseAction hook (button-press logger) ──────────────────────────────────
     // Fires for every action the local ActionManager attempts. We only LOG when
-    // a session is active and the caller is the local player — enough to
-    // reconstruct what the user pressed during a fight. The hook itself is
-    // pass-through; we never alter the return or args.
+    // a session is active. The hook itself is pass-through; we never alter the
+    // return or args.
     private unsafe bool OnUseAction(
-        FFXIVClientStructs.FFXIV.Client.Game.ActionManager* thisPtr,
-        FFXIVClientStructs.FFXIV.Client.Game.ActionType     actionType,
-        uint                                                actionId,
-        ulong                                               targetId,
-        uint                                                extraParam,
-        FFXIVClientStructs.FFXIV.Client.Game.ActionManager.UseActionMode mode,
-        uint                                                comboRouteId,
-        bool*                                               outOptAreaTargeted)
+        ActionManager*              thisPtr,
+        ActionType                  actionType,
+        uint                        actionId,
+        ulong                       targetId,
+        uint                        extraParam,
+        ActionManager.UseActionMode mode,
+        uint                        comboRouteId,
+        bool*                       outOptAreaTargeted)
     {
         bool ret = false;
         try
@@ -565,31 +611,20 @@ public sealed class CombatTracker : IDisposable
         ActionEffectHandler.TargetEffects* effects,
         GameObjectId*                      targetEntityIds)
     {
-        // Reset per-packet snapshot registers. Any local-cast Damage entry
-        // inside ProcessEffects will refill these; the same packet's
-        // ApplyStatusEffectTarget entry reads them.
-        _packetInitDamage = 0;
-        _packetInitCrit   = false;
-        _packetInitDh     = false;
-
         try
         {
-            if (header->NumTargets > 0)
+            if (header != null && effects != null && targetEntityIds != null
+                && header->NumTargets > 0 && !IsLoading())
             {
                 // Retroactive session start. The InCombat ConditionFlag flips a
                 // few hundred ms AFTER the first damage exchange — long enough
-                // to lose an opening Stormbite (instant cast, applies DoT and
-                // ~11k damage before the in-combat state goes live). Confirmed
-                // against ACT + in-game combat log: Stormbite landed but the
-                // plugin had ActiveSession == null and dropped the effect.
-                // Fix: if local is the caster AND any effect entry is damage,
-                // start the session here. The framework tick still handles the
-                // common path; this just closes the pre-combat race.
-                if (ActiveSession == null && HasLocalCasterDamage(casterEntityId, effects, header->NumTargets))
+                // to lose an opening instant cast (BROKEN.md #3). If local is the
+                // caster AND any effect entry is damage, start the session here.
+                if (ActiveSession == null && HasLocalCasterDamage(casterEntityId, effects))
                     StartSession();
 
                 if (ActiveSession != null)
-                    ProcessEffects(casterEntityId, casterPtr, header, effects, targetEntityIds);
+                    ProcessEffects(casterEntityId, header, effects, targetEntityIds);
             }
         }
         catch (Exception ex)
@@ -598,17 +633,15 @@ public sealed class CombatTracker : IDisposable
         }
         finally
         {
+            // Original runs AFTER we read: target CurrentHp is still the pre-hit
+            // value, which overheal and killing-blow detection rely on.
             _hook!.Original(casterEntityId, casterPtr, targetPos, header, effects, targetEntityIds);
         }
     }
 
     /// <summary>True if the caster is the local player and at least one effect
-    /// entry on the first target is a damage kind. Cheap scan — only inspects
-    /// the first target's 8 entries.</summary>
-    private unsafe bool HasLocalCasterDamage(
-        uint casterEntityId,
-        ActionEffectHandler.TargetEffects* effects,
-        ushort numTargets)
+    /// entry on the first target is a damage kind.</summary>
+    private unsafe bool HasLocalCasterDamage(uint casterEntityId, ActionEffectHandler.TargetEffects* effects)
     {
         var localId = _objectTable.LocalPlayer?.EntityId ?? 0;
         if (localId == 0 || casterEntityId != localId) return false;
@@ -624,294 +657,343 @@ public sealed class CombatTracker : IDisposable
 
     private unsafe void ProcessEffects(
         uint                               casterEntityId,
-        Character*                         casterPtr,
         ActionEffectHandler.Header*        header,
         ActionEffectHandler.TargetEffects* effects,
         GameObjectId*                      targetEntityIds)
     {
-        if (ActiveSession == null) return;
+        var session = ActiveSession;
+        if (session == null) return;
 
-        var numTargets = header->NumTargets;
-        var actionId   = header->ActionId;
-        var isAoe      = numTargets >= 3;
-        var tickMs     = (long)(DateTime.UtcNow - ActiveSession.StartTime).TotalMilliseconds;
-        var actionName = GetActionName(actionId);
+        var numTargets  = header->NumTargets;
+        var rawActionId = header->ActionId;
+        var isItem      = header->ActionType == HeaderActionTypeItem;
+        // HQ items arrive as id + 1,000,000.
+        var abilityId   = isItem ? ItemAbilityBase + rawActionId % 1_000_000 : rawActionId;
+        var abilityName = isItem ? GetItemName(rawActionId % 1_000_000) : GetActionName(rawActionId);
+        var isAoe       = numTargets >= 3;
+        var tickMs      = SessionMs(session);
 
-        // ── Attribution: Limit Break > Pet > original caster ─────────────────
-        // Limit Break actions are routed to a shared pseudo-combatant. Otherwise
-        // if the caster is a pet (OwnerId points to a real entity), credit the
-        // owner instead — fixes DRK Living Shadow, SMN Bahamut, SCH Eos, MCH
-        // Automaton Queen.
-        CombatantData? casterData;
-        bool isLimitBreak = IsLimitBreakAction(actionId);
-        if (isLimitBreak)
-        {
-            casterData = GetOrCreateLimitBreakCombatant(ActiveSession);
-        }
-        else
-        {
-            uint       effectiveCasterId  = casterEntityId;
-            Character* effectiveCasterPtr = casterPtr;
-            if (casterPtr != null)
-            {
-                var ownerId = casterPtr->OwnerId;
-                if (ownerId != 0 && ownerId != NoOwnerSentinel)
-                {
-                    effectiveCasterId = ownerId;
-                    var ownerObj = _objectTable.FirstOrDefault(o => o.EntityId == ownerId);
-                    effectiveCasterPtr = ownerObj != null
-                        ? (Character*)ownerObj.Address
-                        : null;
-                }
-            }
-            casterData = GetOrCreateCombatant(ActiveSession, effectiveCasterId, effectiveCasterPtr);
-        }
+        // ── Attribution: Limit Break > Pet owner > original caster ───────────
+        CombatantData? casterData = !isItem && IsLimitBreakAction(rawActionId)
+            ? GetOrCreateLimitBreakCombatant(session)
+            : ResolveCombatant(session, casterEntityId);
+        var casterLabel = SourceLabel(casterEntityId);
 
         var effectsBase = (byte*)effects;
 
         for (int t = 0; t < numTargets && t < 32; t++)
         {
-            var targetId      = targetEntityIds[t].ObjectId;
-            if (targetId == 0) continue;
+            var targetId = (uint)targetEntityIds[t].ObjectId;
+            if (targetId == 0 || targetId == NoOwnerSentinel) continue;
 
             var targetEffBase = effectsBase + t * (EffectSize * EffectsPerTarget);
-            var targetData    = GetOrCreateCombatantById(ActiveSession, targetId);
+            CombatantData? targetData = null;
+            bool targetLooked = false;
 
             for (int e = 0; e < EffectsPerTarget; e++)
             {
                 var effPtr = targetEffBase + e * EffectSize;
                 var kind   = (EffectKind)effPtr[0];
+                if (kind != EffectKind.Damage && kind != EffectKind.BlockedDamage
+                    && kind != EffectKind.ParriedDamage && kind != EffectKind.Heal)
+                    continue;
+
                 var param0 = effPtr[1];                       // crit (0x20), DH (0x40) for Damage
+                var param1 = effPtr[2];                       // crit (0x20) for Heal
                 var param3 = effPtr[4];                       // high word multiplier
                 var param4 = effPtr[5];                       // flags: 0x40 = extend, 0x80 = source entry
                 var value  = (long)*(ushort*)(effPtr + 6);    // ushort Value
 
-                // The previous build read the flag byte from effPtr[6], which is the LOW BYTE
-                // of Value — that caused spurious extension by Param3*65536 on roughly half
-                // of all medium-magnitude hits. The flag actually lives in Param4 at offset 5.
+                // The flag lives in Param4 (offset 5), NOT the low byte of Value.
                 if ((param4 & 0x40) != 0)
                     value += (long)param3 << 16;
-
                 if (value <= 0) continue;
 
-                bool isCritical  = (param0 & 0x20) != 0;
-                bool isDirectHit = (param0 & 0x40) != 0;
                 bool isSourceEntry = (param4 & 0x80) != 0;
-                var casterName = casterData?.Name ?? $"#{casterEntityId}";
-                var targetName = targetData?.Name ?? $"#{targetId}";
-                var casterType = casterData?.Type.ToString() ?? "null";
-                var targetType = targetData?.Type.ToString() ?? "null";
-                _log.Debug($"[DM] kind={(byte)kind}(0x{(byte)kind:X2} {kind}) " +
-                           $"action={actionId}({actionName}) val={value}" +
-                           (isCritical ? " CRIT" : "") + (isDirectHit ? " DH" : "") +
-                           $" caster={casterName}[{casterType}] target={targetName}[{targetType}]" +
-                           (targetId == casterEntityId ? " SELF" : ""));
+                bool isHeal        = kind == EffectKind.Heal;
+                bool isCritical    = isHeal ? (param1 & 0x20) != 0 : (param0 & 0x20) != 0;
+                bool isDirectHit   = !isHeal && (param0 & 0x40) != 0;
 
-                // JSONL log entry per effect entry — captures kind, value, flags,
-                // caster/target IDs. The log file is the source of truth for
-                // diagnosing "why didn't X show up in the meter".
+                if (!targetLooked)
+                {
+                    targetData   = GetOrCreateCombatantById(session, targetId);
+                    targetLooked = true;
+                }
+
                 try
                 {
-                    var json = "\"e\":\"effect\"," +
-                               "\"kind\":" + (byte)kind + "," +
-                               "\"aid\":" + actionId + "," +
-                               "\"an\":\"" + CombatLog.Esc(actionName) + "\"," +
-                               "\"caster\":" + casterEntityId + "," +
-                               "\"target\":" + targetId + "," +
-                               "\"effCaster\":" + (casterData?.EntityId ?? 0) + "," +
-                               "\"val\":" + value + "," +
-                               "\"crit\":" + (isCritical ? "true" : "false") + "," +
-                               "\"dh\":" + (isDirectHit ? "true" : "false") + "," +
-                               "\"src\":" + (isSourceEntry ? "true" : "false") + "," +
-                               "\"slot\":" + e + "," +
-                               "\"isAA\":" + (IsAutoAttackAction(actionId) ? "true" : "false");
-                    _combatLog.Write(json);
+                    _combatLog.Write(
+                        "\"e\":\"effect\"," +
+                        "\"kind\":" + (byte)kind + "," +
+                        "\"aid\":" + rawActionId + "," +
+                        "\"item\":" + (isItem ? "true" : "false") + "," +
+                        "\"an\":\"" + CombatLog.Esc(abilityName) + "\"," +
+                        "\"caster\":" + casterEntityId + "," +
+                        "\"target\":" + targetId + "," +
+                        "\"effCaster\":" + (casterData?.EntityId ?? 0) + "," +
+                        "\"val\":" + value + "," +
+                        "\"crit\":" + (isCritical ? "true" : "false") + "," +
+                        "\"dh\":" + (isDirectHit ? "true" : "false") + "," +
+                        "\"src\":" + (isSourceEntry ? "true" : "false") + "," +
+                        "\"slot\":" + e);
                 }
                 catch { /* never fail combat over a log entry */ }
 
-                switch (kind)
+                if (!isHeal)
                 {
-                    case EffectKind.Damage:
-                    case EffectKind.BlockedDamage:
-                    case EffectKind.ParriedDamage:
+                    if (isSourceEntry)
                     {
-                        bool killingBlow = IsKillingBlow(targetId, value);
-                        bool isSelfHit   = targetId == casterEntityId;
-
-                        // Remember the initial-hit characteristics for this
-                        // packet so the ApplyStatusEffectTarget slot (which
-                        // arrives later in the same effect array) can hand the
-                        // simulator a clean stat snapshot.
-                        var localIdHit = _objectTable.LocalPlayer?.EntityId ?? 0;
-                        if (casterEntityId == localIdHit && !isSelfHit)
-                        {
-                            _packetInitDamage = value;
-                            _packetInitCrit   = isCritical;
-                            _packetInitDh     = isDirectHit;
-
-                            // Rolling-average crit/DH rate from observed local
-                            // hits. Used by the simulator for per-tick rolls.
-                            _localTotalHits++;
-                            if (isCritical)  _localCritHits++;
-                            if (isDirectHit) _localDhHits++;
-                            if (_localTotalHits >= 5)
-                            {
-                                _localCritRate = (double)_localCritHits / _localTotalHits;
-                                _localDhRate   = (double)_localDhHits   / _localTotalHits;
-                            }
-                        }
-
-                        // Only push auto-attack values into the dedup buffer — those
-                        // are the only ActionEffects that share FlyTextKind with DoT
-                        // ticks. Direct hits fire `Damage*` FlyText which the plugin
-                        // doesn't dedup against, so pushing them just created false
-                        // collisions that swallowed real DoT ticks.
-                        if (IsAutoAttackAction(actionId))
-                            RecordRecentHit(_recentDamageHits, value, tickMs);
-
-                        // Damage dealt: record for any hit that isn't a self-hit.
-                        // Self-heals like Recuperate arrive as EffectKind.Damage with
-                        // casterEntityId == targetId — that's the only case we exclude.
-                        if (casterData != null && !isSelfHit)
-                        {
-                            casterData.TotalDamageDealt += value;
-                            casterData.DamageEvents.Add((tickMs, value));
-                            RecordAbility(casterData.DamageByAbility, actionId, actionName, value, skipMin: killingBlow);
-                        }
-                        // Damage taken: record unless the caster is a party member of the target
-                        // (party members can't damage each other in any content we care about).
-                        // Unknown caster (null) = environment damage — always record.
-                        if (targetData != null && !isSelfHit && casterData?.Type != CombatantType.PartyMember)
-                        {
-                            targetData.TotalDamageTaken += value;
-                            if (isAoe) targetData.TotalAvoidableDamageTaken += value;
-                            RecordAbility(targetData.DamageTakenByAbility, actionId, actionName, value);
-                        }
-                        // Target died on this hit — stop any DoTs we're simulating
-                        // against it. Without this the scheduler ticks past the
-                        // kill: a 57s pull showed +14% overcount before this gate
-                        // (49/48 sim ticks vs ACT's 43/42 actual).
-                        if (killingBlow)
-                            _dotSim.OnTargetDied(targetId);
-                        break;
+                        // Reflected: the target dealt this to the caster.
+                        var dealer   = ResolveCombatant(session, targetId);
+                        var receiver = GetOrCreateCombatantById(session, casterEntityId);
+                        RecordDamage(dealer, casterEntityId, receiver, RetaliationAbilityId, "Retaliation",
+                            value, crit: false, directHit: false, tick: false, aoe: false,
+                            tickMs, SourceLabel(targetId));
                     }
-
-                    case EffectKind.Heal:
+                    else if (targetId != casterEntityId)
                     {
-                        // Push the heal into the FlyText dedup buffer regardless
-                        // of attribution, so the matching FlyText is skipped.
-                        RecordRecentHit(_recentHealHits, value, tickMs);
-
-                        // Only record heals that target a friendly entity — filters out abilities
-                        // like Feint/True North that produce spurious Heal effects on enemies.
-                        if (casterData != null && targetData?.Type != CombatantType.Enemy)
-                        {
-                            var overheal   = ComputeOverheal(targetId, value);
-                            var actualHeal = value - overheal;
-                            casterData.TotalHealingDone     += actualHeal;
-                            casterData.TotalOverhealingDone += overheal;
-                            casterData.HealingEvents.Add((tickMs, actualHeal));
-                            RecordAbility(casterData.HealingByAbility, actionId, actionName, actualHeal, overheal);
-                        }
-                        break;
+                        // Self-targeted Damage entries (Recuperate & co.) are not damage dealt.
+                        RecordDamage(casterData, targetId, targetData, abilityId, abilityName,
+                            value, isCritical, isDirectHit, tick: false, aoe: isAoe, tickMs, casterLabel);
                     }
-
-                    case EffectKind.ApplyStatusEffectTarget:
-                    {
-                        // The user just applied a status to an enemy. If the
-                        // caster is the local player AND we have a recorded
-                        // initial hit value from the same packet, hand it to
-                        // the DoT simulator: the simulator will schedule the
-                        // tick stream and produce per-tick damage events the
-                        // framework loop drains every frame.
-                        var localId = _objectTable.LocalPlayer?.EntityId ?? 0;
-                        if (casterEntityId == localId && targetId != casterEntityId
-                            && targetData?.Type == CombatantType.Enemy
-                            && DoTSimulator.IsSimulatorRelevant(actionId))
-                        {
-                            _dotSim.OnApply(
-                                targetId:        targetId,
-                                casterId:        localId,
-                                actionId:        actionId,
-                                initialHitValue: _packetInitDamage,
-                                initialCrit:     _packetInitCrit,
-                                initialDh:       _packetInitDh,
-                                casterCritRate:  _localCritRate,
-                                casterDhRate:    _localDhRate,
-                                tickMs:          tickMs);
-                        }
-
-                        // Keep the legacy generic tracker for now so the old
-                        // FlyText fallback (if it ever fires) still has a
-                        // place to attribute. Harmless when the simulator is
-                        // running.
-                        if (casterEntityId == localId && targetId != casterEntityId
-                            && targetData?.Type == CombatantType.Enemy)
-                        {
-                            RegisterActiveDot(targetId, actionId, actionName, tickMs);
-                        }
-                        break;
-                    }
+                }
+                else if (casterData != null)
+                {
+                    // SourceEntry heals land on the caster (Holy Spirit's self-heal,
+                    // Bloodwhetting, …) even though the packet targets an enemy.
+                    var healTargetId = isSourceEntry ? casterEntityId : targetId;
+                    var healTarget   = isSourceEntry ? GetOrCreateCombatantById(session, casterEntityId) : targetData;
+                    RecordHeal(casterData, healTargetId, healTarget, abilityId, abilityName,
+                        value, isCritical, tick: false, tickMs, casterLabel);
                 }
             }
         }
     }
 
-    // ── Active-DoT tracking (local player only) ──────────────────────────────
-    private void RegisterActiveDot(uint targetId, uint actionId, string actionName, long tickMs)
+    // ── ActorControl hook → DoT / HoT ticks ───────────────────────────────────
+    private void OnActorControl(
+        uint entityId, uint category,
+        uint arg1, uint arg2, uint arg3, uint arg4,
+        uint arg5, uint arg6, uint arg7, uint arg8,
+        ulong targetId, byte isRecorded)
     {
-        // Same (target, action) re-applied (e.g. Iron Jaws refresh) — bump the
-        // expiry forward and reset the tick clock so the next tick credits to
-        // this fresh application.
-        for (int i = 0; i < _activeDots.Count; i++)
+        try
         {
-            var d = _activeDots[i];
-            if (d.TargetId == targetId && d.ActionId == actionId)
+            TickDiagnostics.Observe(entityId, category, arg1, arg2, arg3, arg4, arg5);
+
+            switch (category)
             {
-                d.AppliedAtMs  = tickMs;
-                d.LastTickAtMs = tickMs;
-                d.ExpiresAtMs  = tickMs + DefaultDotDurationMs;
-                return;
+                case ActorControlDoT:
+                    OnStatusTick(entityId, statusId: arg1, amount: arg2, sourceId: arg3, heal: false);
+                    break;
+                case ActorControlHoT:
+                    OnStatusTick(entityId, statusId: arg1, amount: arg2, sourceId: arg3, heal: true);
+                    break;
+                case ActorControlDeath:
+                    OnDeathNotice(entityId);
+                    break;
             }
         }
-        _activeDots.Add(new ActiveDot
+        catch (Exception ex)
         {
-            TargetId     = targetId,
-            ActionId     = actionId,
-            ActionName   = actionName,
-            AppliedAtMs  = tickMs,
-            LastTickAtMs = tickMs,
-            ExpiresAtMs  = tickMs + DefaultDotDurationMs,
-        });
+            _log.Error($"DamageMeter: tick hook error — {ex.Message}");
+        }
+        finally
+        {
+            _actorControlHook!.Original(entityId, category, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, targetId, isRecorded);
+        }
     }
 
-    /// <summary>Returns the active DoT whose last tick is the most overdue, or
-    /// null if no DoT is active. Also prunes expired entries.</summary>
-    private ActiveDot? PickActiveDotForTick(long tickMs)
+    public TickDiagnostics TickDiagnostics { get; } = new();
+
+    private void OnStatusTick(uint targetId, uint statusId, long amount, uint sourceId, bool heal)
     {
-        for (int i = _activeDots.Count - 1; i >= 0; i--)
-            if (_activeDots[i].ExpiresAtMs < tickMs)
-                _activeDots.RemoveAt(i);
+        if (amount <= 0 || IsLoading()) return;
+        var session = ActiveSession;
+        if (session == null) return;
+        var tickMs = SessionMs(session);
 
-        ActiveDot? oldest = null;
-        foreach (var d in _activeDots)
-            if (oldest == null || d.LastTickAtMs < oldest.LastTickAtMs)
-                oldest = d;
-        return oldest;
+        try
+        {
+            _combatLog.Write(
+                "\"e\":\"tick\"," +
+                "\"heal\":" + (heal ? "true" : "false") + "," +
+                "\"status\":" + statusId + "," +
+                "\"src\":" + sourceId + "," +
+                "\"target\":" + targetId + "," +
+                "\"val\":" + amount);
+        }
+        catch { }
+
+        if (statusId != 0)
+        {
+            LearnTickStrength(sourceId, statusId, amount);
+            CreditTick(session, sourceId, targetId, statusId, amount, heal, tickMs);
+            return;
+        }
+
+        // Combined tick: the server summed every DoT (or HoT) on the target.
+        // Split the real amount between the matching statuses on the target —
+        // the total credited is always exactly what the server sent.
+        var shares = CombinedTickCandidates(targetId, heal);
+        if (shares.Count == 0)
+        {
+            CreditTick(session, sourceId, targetId, 0, amount, heal, tickMs);
+            return;
+        }
+        if (shares.Count == 1)
+        {
+            LearnTickStrength(shares[0].Source, shares[0].Status, amount);
+            CreditTick(session, shares[0].Source, targetId, shares[0].Status, amount, heal, tickMs);
+            return;
+        }
+
+        double total = 0;
+        foreach (var s in shares) total += s.Weight;
+        long given = 0;
+        for (int i = 0; i < shares.Count; i++)
+        {
+            long part = i == shares.Count - 1
+                ? amount - given
+                : (long)Math.Round(amount * shares[i].Weight / total);
+            given += part;
+            if (part > 0)
+                CreditTick(session, shares[i].Source, targetId, shares[i].Status, part, heal, tickMs);
+        }
     }
 
-    // ── Ability stats helpers ─────────────────────────────────────────────────
+    private List<(uint Source, uint Status, double Weight)> CombinedTickCandidates(uint targetId, bool heal)
+    {
+        var list = new List<(uint Source, uint Status, double Weight)>();
+        if (_objectTable.SearchByEntityId(targetId) is not IBattleChara target) return list;
+
+        foreach (var st in target.StatusList)
+        {
+            if (st == null || st.StatusId == 0) continue;
+            var src = st.SourceId;
+            if (src == 0 || src == NoOwnerSentinel) continue;
+            var potency = _statusTicks.Weight(st.StatusId, heal);
+            if (potency <= 0) continue;
+            list.Add((src, st.StatusId, potency));
+        }
+        if (list.Count < 2) return list;
+
+        // Scale each share by how hard its caster's ticks have been hitting.
+        // Unknown casters get the mean of the known ones (or 1 if none known).
+        double known = 0; int knownCount = 0;
+        foreach (var c in list)
+            if (_tickStrength.TryGetValue(c.Source, out var k)) { known += k; knownCount++; }
+        var fallback = knownCount > 0 ? known / knownCount : 1.0;
+        for (int i = 0; i < list.Count; i++)
+        {
+            var strength = _tickStrength.TryGetValue(list[i].Source, out var k) ? k : fallback;
+            list[i] = (list[i].Source, list[i].Status, list[i].Weight * strength);
+        }
+        return list;
+    }
+
+    private void LearnTickStrength(uint sourceId, uint statusId, long amount)
+    {
+        if (sourceId == 0 || sourceId == NoOwnerSentinel) return;
+        var potency = _statusTicks.Potency(statusId);
+        if (potency <= 0) return;
+        var s = amount / (double)potency;
+        _tickStrength[sourceId] = _tickStrength.TryGetValue(sourceId, out var old) ? old * 0.8 + s * 0.2 : s;
+    }
+
+    private void CreditTick(CombatSession session, uint sourceId, uint targetId, uint statusId,
+                            long amount, bool heal, long tickMs)
+    {
+        var abilityId = StatusAbilityBase + statusId;
+        var label = statusId == 0
+            ? (heal ? "Combined HoT" : "Combined DoT")
+            : $"{_statusTicks.Name(statusId)} ({(heal ? "HoT" : "DoT")})";
+
+        bool validSource = sourceId != 0 && sourceId != NoOwnerSentinel;
+        var dealer   = validSource ? ResolveCombatant(session, sourceId) : null;
+        var receiver = GetOrCreateCombatantById(session, targetId);
+
+        if (heal)
+        {
+            if (dealer != null)
+                RecordHeal(dealer, targetId, receiver, abilityId, label, amount, crit: false, tick: true, tickMs, dealer.Name);
+        }
+        else
+        {
+            RecordDamage(dealer, targetId, receiver, abilityId, label, amount,
+                crit: false, directHit: false, tick: true, aoe: false, tickMs,
+                validSource ? SourceLabel(sourceId) : "Environment");
+        }
+    }
+
+    // ── Recording ─────────────────────────────────────────────────────────────
+    private void RecordDamage(
+        CombatantData? dealer, uint receiverId, CombatantData? receiver,
+        uint abilityId, string abilityName, long value,
+        bool crit, bool directHit, bool tick, bool aoe, long tickMs, string sourceLabel)
+    {
+        bool killingBlow = IsKillingBlow(receiverId, value);
+
+        if (dealer != null)
+        {
+            dealer.TotalDamageDealt += value;
+            dealer.DamageEvents.Add((tickMs, value));
+            RecordAbility(dealer.DamageByAbility, abilityId, abilityName, value,
+                skipMin: killingBlow, crit: crit, directHit: directHit, tick: tick);
+        }
+
+        // Party members can't damage each other in any content we care about;
+        // anything else that lands is damage taken (environment included).
+        if (receiver != null
+            && !(dealer?.Type == CombatantType.PartyMember && receiver.Type == CombatantType.PartyMember))
+        {
+            receiver.TotalDamageTaken += value;
+            if (aoe) receiver.TotalAvoidableDamageTaken += value;
+            RecordAbility(receiver.DamageTakenByAbility, abilityId, abilityName, value, tick: tick);
+            if (receiver.Type == CombatantType.PartyMember)
+                Remember(receiverId, sourceLabel, abilityName, value, heal: false, crit);
+        }
+
+        _lastActivityUtc = DateTime.UtcNow;
+    }
+
+    private void RecordHeal(
+        CombatantData healer, uint targetId, CombatantData? target,
+        uint abilityId, string abilityName, long value, bool crit, bool tick, long tickMs, string sourceLabel)
+    {
+        // Heals landing on an enemy from a non-enemy are mechanics noise
+        // (Feint/True North style entries), not healing done.
+        if (target?.Type == CombatantType.Enemy && healer.Type != CombatantType.Enemy) return;
+
+        var overheal   = ComputeOverheal(targetId, value);
+        var actualHeal = value - overheal;
+        healer.TotalHealingDone     += actualHeal;
+        healer.TotalOverhealingDone += overheal;
+        healer.HealingEvents.Add((tickMs, actualHeal));
+        RecordAbility(healer.HealingByAbility, abilityId, abilityName, actualHeal, overheal,
+            crit: crit, tick: tick);
+
+        if (target?.Type == CombatantType.PartyMember)
+            Remember(targetId, sourceLabel, abilityName, value, heal: true, crit);
+
+        _lastActivityUtc = DateTime.UtcNow;
+    }
+
     private static void RecordAbility(
         Dictionary<uint, AbilityStats> dict,
-        uint actionId, string name, long amount, long overheal = 0, bool skipMin = false)
+        uint actionId, string name, long amount, long overheal = 0, bool skipMin = false,
+        bool crit = false, bool directHit = false, bool tick = false)
     {
         if (!dict.TryGetValue(actionId, out var stats))
         {
-            stats = new AbilityStats { ActionId = actionId, Name = name };
+            stats = new AbilityStats { ActionId = actionId, Name = name, IsTick = tick };
             dict[actionId] = stats;
         }
-        stats.Record(amount, overheal, skipMin);
+        stats.Record(amount, overheal, skipMin, crit, directHit);
     }
+
+    private static long SessionMs(CombatSession session)
+        => (long)(DateTime.UtcNow - session.StartTime).TotalMilliseconds;
 
     /// <summary>
     /// Returns true if this hit would kill the target (pre-hit HP &lt;= hit value).
@@ -919,12 +1001,150 @@ public sealed class CombatTracker : IDisposable
     /// </summary>
     private bool IsKillingBlow(uint targetId, long value)
     {
-        var obj = _objectTable.FirstOrDefault(o => o.EntityId == targetId);
-        if (obj is IBattleChara chara && chara.CurrentHp > 0)
+        if (_objectTable.SearchByEntityId(targetId) is IBattleChara chara && chara.CurrentHp > 0)
             return (long)chara.CurrentHp <= value;
         return false;
     }
 
+    private long ComputeOverheal(uint targetId, long healValue)
+    {
+        if (_objectTable.SearchByEntityId(targetId) is IBattleChara chara)
+        {
+            var missing = (long)chara.MaxHp - (long)chara.CurrentHp;
+            if (missing <= 0) return healValue;
+            return Math.Max(0, healValue - missing);
+        }
+        return 0;
+    }
+
+    // ── Death recap ───────────────────────────────────────────────────────────
+    private void Remember(uint entityId, string source, string ability, long amount, bool heal, bool crit)
+    {
+        if (!_recap.TryGetValue(entityId, out var q))
+        {
+            q = new Queue<RecapEntry>();
+            _recap[entityId] = q;
+        }
+
+        int hp = 0;
+        if (_objectTable.SearchByEntityId(entityId) is ICharacter c && c.MaxHp > 0)
+        {
+            // HP hasn't been applied yet when the hook runs — project it.
+            long after = heal ? Math.Min(c.MaxHp, c.CurrentHp + amount) : Math.Max(0, c.CurrentHp - amount);
+            hp = (int)(after * 100 / c.MaxHp);
+        }
+
+        q.Enqueue(new RecapEntry
+        {
+            Time      = DateTime.UtcNow,
+            Source    = source,
+            Ability   = ability,
+            Amount    = amount,
+            Heal      = heal,
+            Crit      = crit,
+            HpPercent = hp,
+        });
+        while (q.Count > RecapEventsKept) q.Dequeue();
+    }
+
+    /// <summary>Server death notice (ActorControl 0x6). Authoritative and
+    /// instant; the HP poll below is the fallback for anything it misses.</summary>
+    private void OnDeathNotice(uint entityId)
+    {
+        var session = ActiveSession;
+        if (session == null) return;
+        if (_deadState.TryGetValue(entityId, out var already) && already) return;
+        if (_objectTable.SearchByEntityId(entityId) is not ICharacter ch) return;
+        if (!IsPartyEntity(session, entityId, ch)) return;
+        _deadState[entityId] = true;
+        RecordDeath(session, entityId, ch, DateTime.UtcNow);
+    }
+
+    private bool IsPartyEntity(CombatSession session, uint entityId, IGameObject obj)
+    {
+        if (session.Combatants.TryGetValue(entityId, out var c))
+            return c.Type == CombatantType.PartyMember;
+        return DetermineType(entityId, obj) == CombatantType.PartyMember;
+    }
+
+    private void PollDeaths(DateTime now)
+    {
+        var session = ActiveSession;
+        if (session == null) return;
+
+        var ids = new HashSet<uint>();
+        var localId = _objectTable.LocalPlayer?.EntityId ?? 0;
+        if (localId != 0) ids.Add(localId);
+        foreach (var m in _partyList)
+            if (m != null && m.EntityId != 0 && m.EntityId != NoOwnerSentinel) ids.Add(m.EntityId);
+        foreach (var c in session.Combatants.Values)
+            if (c.Type == CombatantType.PartyMember && c.EntityId != LimitBreakEntityId) ids.Add(c.EntityId);
+
+        foreach (var id in ids)
+        {
+            if (_objectTable.SearchByEntityId(id) is not ICharacter ch) continue;
+            bool isDead = ch.IsDead || ch.CurrentHp == 0;
+            if (!_deadState.TryGetValue(id, out var wasDead))
+            {
+                _deadState[id] = isDead;   // first sighting — no transition
+                continue;
+            }
+            _deadState[id] = isDead;
+            if (isDead && !wasDead) RecordDeath(session, id, ch, now);
+        }
+    }
+
+    private void RecordDeath(CombatSession session, uint id, ICharacter ch, DateTime now)
+    {
+        var combatant = GetOrCreateCombatantById(session, id);
+        if (combatant != null) combatant.Deaths++;
+
+        var record = new DeathRecord
+        {
+            TickMs     = SessionMs(session),
+            EntityId   = id,
+            Name       = ch.Name.TextValue,
+            ClassJobId = (byte)ch.ClassJob.RowId,
+        };
+
+        if (_recap.TryGetValue(id, out var q))
+        {
+            RecapEntry? lastHit = null;
+            foreach (var r in q)
+            {
+                var before = (now - r.Time).TotalSeconds;
+                if (before > RecapWindowSeconds) continue;
+                record.Events.Add(new DeathEvent
+                {
+                    SecondsBefore = Math.Round(before, 2),
+                    Source        = r.Source,
+                    Ability       = r.Ability,
+                    Amount        = r.Amount,
+                    Heal          = r.Heal,
+                    Crit          = r.Crit,
+                    HpPercent     = r.HpPercent,
+                });
+                if (!r.Heal) lastHit = r;
+            }
+            if (lastHit != null) record.Killer = $"{lastHit.Ability} · {lastHit.Source}";
+            q.Clear();
+        }
+
+        session.Deaths.Add(record);
+        _lastActivityUtc = DateTime.UtcNow;
+
+        try
+        {
+            _combatLog.Write(
+                "\"e\":\"death\"," +
+                "\"id\":" + id + "," +
+                "\"name\":\"" + CombatLog.Esc(record.Name) + "\"," +
+                "\"killer\":\"" + CombatLog.Esc(record.Killer) + "\"");
+        }
+        catch { }
+    }
+
+    // ── Names ─────────────────────────────────────────────────────────────────
     private string GetActionName(uint actionId)
     {
         if (_actionNames.TryGetValue(actionId, out var cached)) return cached;
@@ -944,25 +1164,65 @@ public sealed class CombatTracker : IDisposable
         }
     }
 
+    private string GetItemName(uint itemId)
+    {
+        if (_itemNames.TryGetValue(itemId, out var cached)) return cached;
+        string result = $"Item #{itemId}";
+        try
+        {
+            var name = _dataManager
+                .GetExcelSheet<Lumina.Excel.Sheets.Item>()
+                ?.GetRowOrDefault(itemId)?.Name.ToString();
+            if (!string.IsNullOrWhiteSpace(name)) result = name;
+        }
+        catch { /* keep the fallback */ }
+        _itemNames[itemId] = result;
+        return result;
+    }
+
+    /// <summary>Display name of an entity for death recaps ("Environment" when
+    /// the id is a sentinel or the object is gone).</summary>
+    private string SourceLabel(uint entityId)
+    {
+        if (entityId == 0 || entityId == NoOwnerSentinel) return "Environment";
+        var name = _objectTable.SearchByEntityId(entityId)?.Name.TextValue;
+        return string.IsNullOrEmpty(name) ? "Unknown" : name;
+    }
+
     // ── Combatant resolution ──────────────────────────────────────────────────
-    private unsafe CombatantData? GetOrCreateCombatant(
-        CombatSession session, uint entityId, Character* charPtr)
+    /// <summary>Combatant to credit for something <paramref name="entityId"/>
+    /// did: its owner if it's a pet/companion (Esteem → DRK, Eos → SCH, …),
+    /// otherwise itself.</summary>
+    private unsafe CombatantData? ResolveCombatant(CombatSession session, uint entityId)
+    {
+        if (entityId == 0 || entityId == NoOwnerSentinel) return null;
+        var obj = _objectTable.SearchByEntityId(entityId);
+        if (obj != null)
+        {
+            var ownerId = obj.OwnerId;
+            if (ownerId != 0 && ownerId != NoOwnerSentinel && ownerId != entityId)
+            {
+                var owner = _objectTable.SearchByEntityId(ownerId);
+                if (owner != null) { entityId = ownerId; obj = owner; }
+            }
+        }
+        return GetOrCreateCombatant(session, entityId, obj);
+    }
+
+    private unsafe CombatantData? GetOrCreateCombatant(CombatSession session, uint entityId, IGameObject? obj)
     {
         if (entityId == 0) return null;
         if (session.Combatants.TryGetValue(entityId, out var existing)) return existing;
 
         var data = new CombatantData { EntityId = entityId };
-        var obj  = _objectTable.FirstOrDefault(o => o.EntityId == entityId);
-
         if (obj != null)
         {
             data.Name  = obj.Name.TextValue;
             data.World = GetPlayerWorld(obj);
             data.Type  = DetermineType(entityId, obj);
+            if (obj is IBattleChara chara)
+                data.ClassJobId = (byte)chara.ClassJob.RowId;
         }
-
-        if (charPtr != null)
-            data.ClassJobId = charPtr->CharacterData.ClassJob;
 
         session.Combatants[entityId] = data;
         return data;
@@ -970,54 +1230,39 @@ public sealed class CombatTracker : IDisposable
 
     private CombatantData? GetOrCreateCombatantById(CombatSession session, uint entityId)
     {
-        if (entityId == 0) return null;
+        if (entityId == 0 || entityId == NoOwnerSentinel) return null;
         if (session.Combatants.TryGetValue(entityId, out var existing)) return existing;
 
-        var obj = _objectTable.FirstOrDefault(o => o.EntityId == entityId);
+        var obj = _objectTable.SearchByEntityId(entityId);
         if (obj == null) return null;
-
-        var data = new CombatantData
-        {
-            EntityId = entityId,
-            Name     = obj.Name.TextValue,
-            World    = GetPlayerWorld(obj),
-            Type     = DetermineType(entityId, obj),
-        };
-
-        if (obj is IBattleChara chara)
-            data.ClassJobId = (byte)chara.ClassJob.RowId;
-
-        session.Combatants[entityId] = data;
-        return data;
+        return GetOrCreateCombatant(session, entityId, obj);
     }
 
     private CombatantType DetermineType(uint entityId, IGameObject obj)
     {
-        if (obj is IPlayerCharacter)
+        if (obj is IPlayerCharacter pc)
         {
-            // Check if in the local party list
+            if (entityId == (_objectTable.LocalPlayer?.EntityId ?? 0))
+                return CombatantType.PartyMember;
             foreach (var member in _partyList)
             {
                 if (member.EntityId == entityId)
                     return CombatantType.PartyMember;
             }
+            if ((pc.StatusFlags & StatusFlags.PartyMember) != 0)
+                return CombatantType.PartyMember;
             return CombatantType.FriendlyPlayer;
+        }
+        if (obj is IBattleNpc npc)
+        {
+            var kind = (int)npc.BattleNpcKind;
+            if (kind == NpcKindNpcPartyMember) return CombatantType.PartyMember;
+            if (kind == NpcKindPet || kind == NpcKindChocobo) return CombatantType.Unknown;
+            return CombatantType.Enemy;
         }
         if (obj is IBattleChara)
             return CombatantType.Enemy;
         return CombatantType.Unknown;
-    }
-
-    private long ComputeOverheal(uint targetId, long healValue)
-    {
-        var obj = _objectTable.FirstOrDefault(o => o.EntityId == targetId);
-        if (obj is IBattleChara chara)
-        {
-            var missing = (long)chara.MaxHp - (long)chara.CurrentHp;
-            if (missing <= 0) return healValue;
-            return Math.Max(0, healValue - missing);
-        }
-        return 0;
     }
 
     private static string GetPlayerWorld(IGameObject obj)
@@ -1081,7 +1326,10 @@ public sealed class CombatTracker : IDisposable
         {
             var settings = new JsonSerializerSettings { NullValueHandling = NullValueHandling.Ignore };
             var json     = JsonConvert.SerializeObject(Store, Formatting.Indented, settings);
-            File.WriteAllText(_storePath, json);
+            // Write-then-move so a crash mid-write can't truncate the history.
+            var tmp = _storePath + ".tmp";
+            File.WriteAllText(tmp, json);
+            File.Move(tmp, _storePath, overwrite: true);
         }
         catch (Exception ex)
         {
@@ -1089,139 +1337,8 @@ public sealed class CombatTracker : IDisposable
         }
     }
 
-    // ── FlyText DoT/HoT tick capture ──────────────────────────────────────────
-    //
-    // FFXIV doesn't deliver status-tick damage through ActionEffectHandler.Receive
-    // (the hook above). Instead, the game's status-effect tick processor fires the
-    // floating "DoT damage" number directly via the FlyText subsystem. Dalamud
-    // exposes that as IFlyTextGui.FlyTextCreated.
-    //
-    // FlyTextKind.AutoAttackOrDot{,Dh,Crit,CritDh} covers both auto-attacks AND
-    // DoT ticks. We disambiguate by the `icon` field: DoT ticks always carry the
-    // applied status effect's icon (non-zero), while auto-attacks pass `icon == 0`.
-    //
-    // FlyText events do NOT carry source / target entity IDs. So we can only
-    // credit the local player. Party-member DoT attribution is the §9.7 gap —
-    // tracked in RESEARCH.md for a future Ravahn-DoTSimulator port.
-    //
-    // Healing FlyText kinds (Healing, HealingCrit) cover both direct heals and
-    // HoT ticks — the icon trick works the same way.
-    private void OnFlyTextCreated(
-        ref FlyTextKind kind,
-        ref int val1,
-        ref int val2,
-        ref SeString text1,
-        ref SeString text2,
-        ref uint color,
-        ref uint icon,
-        ref uint damageTypeIcon,
-        ref float yOffset,
-        ref bool handled)
-    {
-        try
-        {
-            if (ActiveSession == null) return;
-
-            bool isDamageTick = kind == FlyTextKind.AutoAttackOrDot
-                             || kind == FlyTextKind.AutoAttackOrDotDh
-                             || kind == FlyTextKind.AutoAttackOrDotCrit
-                             || kind == FlyTextKind.AutoAttackOrDotCritDh;
-            bool isHealTick   = kind == FlyTextKind.Healing
-                             || kind == FlyTextKind.HealingCrit;
-
-            if (!isDamageTick && !isHealTick)
-            {
-                // Still log uninteresting kinds so the combat log captures every
-                // FlyText event — useful when an expected ability is missing.
-                try
-                {
-                    _combatLog.Write(
-                        "\"e\":\"flytext\"," +
-                        "\"kind\":\"" + kind + "\"," +
-                        "\"v1\":" + val1 + "," +
-                        "\"v2\":" + val2 + "," +
-                        "\"icon\":" + icon + "," +
-                        "\"dti\":" + damageTypeIcon + "," +
-                        "\"handled\":false");
-                }
-                catch { }
-                return;
-            }
-            if (val1 <= 0) return;
-
-            var tickMs = (long)(DateTime.UtcNow - ActiveSession.StartTime).TotalMilliseconds;
-
-            // Value-based dedup against the ring buffer ProcessEffects fills as
-            // it records auto-attack hits. A FlyText that matches a recent
-            // auto-attack ActionEffect IS that ActionEffect's flytext — skip it.
-            // No match = a tick the hook didn't see, i.e. a DoT/HoT.
-            var dedupBuf  = isHealTick ? _recentHealHits : _recentDamageHits;
-            bool dedupHit = TryConsumeRecentHit(dedupBuf, val1, tickMs);
-
-            try
-            {
-                _combatLog.Write(
-                    "\"e\":\"flytext\"," +
-                    "\"kind\":\"" + kind + "\"," +
-                    "\"v1\":" + val1 + "," +
-                    "\"v2\":" + val2 + "," +
-                    "\"icon\":" + icon + "," +
-                    "\"dti\":" + damageTypeIcon + "," +
-                    "\"dedup\":" + (dedupHit ? "true" : "false") + "," +
-                    "\"credited\":" + (dedupHit ? "false" : "true"));
-            }
-            catch { }
-
-            if (dedupHit) return;
-
-            var local = _objectTable.LocalPlayer;
-            var localId = local?.EntityId ?? 0;
-            if (localId == 0) return;
-
-            unsafe
-            {
-                var localPtr = (Character*)(local?.Address ?? IntPtr.Zero);
-                var caster = GetOrCreateCombatant(ActiveSession, localId, localPtr);
-                if (caster == null) return;
-
-                long value = val1;
-
-                if (isDamageTick)
-                {
-                    // CREDITING DISABLED. BROKEN.md §6 + §7: FlyText for damage
-                    // can arrive 4–6+ seconds after its ActionEffect because the
-                    // game queues the popups visually. The dedup window can't
-                    // be stretched far enough without making collisions worse;
-                    // any FlyText that escapes is at this point untrustworthy.
-                    // Worse, the previous per-DoT fallback then credited those
-                    // leaked auto-attack values to whichever DoT was active —
-                    // Stormbite/Caustic Bite rows got polluted with Shot crits.
-                    //
-                    // DoT damage capture is being moved entirely onto the chat
-                    // log path (IChatGui). For now we drop unmatched damage
-                    // FlyText silently rather than mis-credit anything.
-                }
-                else // isHealTick
-                {
-                    // FlyText doesn't tell us overheal, so log full as actual heal.
-                    // The HoT target is unknown from the event; we can't compute
-                    // overheal without it. Accept the inflation; refinement later.
-                    caster.TotalHealingDone += value;
-                    caster.HealingEvents.Add((tickMs, value));
-                    RecordAbility(caster.HealingByAbility, HotPseudoActionId,
-                        "Heal over Time", value);
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            _log.Error($"DamageMeter: FlyText hook error — {ex.Message}");
-        }
-    }
-
     // ── Limit Break detection ─────────────────────────────────────────────────
     // Looks up the action's ActionCategory in Lumina. Category 8 = Limit Break.
-    // Cached because Lumina row reads are expensive and we hit this per effect.
     private bool IsLimitBreakAction(uint actionId)
     {
         if (_limitBreakCache.TryGetValue(actionId, out var cached)) return cached;
@@ -1234,23 +1351,6 @@ public sealed class CombatTracker : IDisposable
         }
         catch { /* unknown action id — leave false */ }
         _limitBreakCache[actionId] = result;
-        return result;
-    }
-
-    // ActionCategory.RowId == 1 in Lumina = AutoAttack. These (and only these)
-    // produce FlyTextKind.AutoAttackOrDot{*}, the same kind DoT ticks use.
-    private bool IsAutoAttackAction(uint actionId)
-    {
-        if (_autoAttackCache.TryGetValue(actionId, out var cached)) return cached;
-        bool result = false;
-        try
-        {
-            var sheet = _dataManager.GetExcelSheet<Lumina.Excel.Sheets.Action>();
-            var row   = sheet?.GetRow(actionId);
-            result = row?.ActionCategory.RowId == 1;
-        }
-        catch { /* unknown action id — leave false */ }
-        _autoAttackCache[actionId] = result;
         return result;
     }
 
@@ -1270,57 +1370,10 @@ public sealed class CombatTracker : IDisposable
         return data;
     }
 
-    // ── FlyText/ActionEffect dedup helpers ────────────────────────────────────
-    private static void RecordRecentHit(List<(long Value, long TickMs)> buf, long value, long tickMs)
-    {
-        TrimExpired(buf, tickMs);
-        buf.Add((value, tickMs));
-    }
-
-    private static bool TryConsumeRecentHit(List<(long Value, long TickMs)> buf, long value, long tickMs)
-    {
-        TrimExpired(buf, tickMs);
-        for (int i = 0; i < buf.Count; i++)
-        {
-            if (buf[i].Value == value)
-            {
-                buf.RemoveAt(i);
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static void TrimExpired(List<(long Value, long TickMs)> buf, long nowMs)
-    {
-        while (buf.Count > 0 && nowMs - buf[0].TickMs > DedupWindowMs)
-            buf.RemoveAt(0);
-    }
-
-    // ── Chat log → DoT capture (diagnostic stage) ─────────────────────────────
-    //
-    // BROKEN.md §6 explains why we're moving DoT capture off FlyText. The
-    // in-game combat log shows DoT ticks reliably regardless of pop-up text
-    // settings, and `IChatGui.ChatMessage` mirrors it. For now we just dump
-    // every chat message during an active session into the combat-log JSONL
-    // so the structure of a real Stormbite/Caustic Bite tick line is visible.
-    // Once we have a captured sample, we'll write the typed parser and route
-    // DoT damage through this path instead of FlyText.
-    // ── Log-message stream → DoT tick capture ────────────────────────────────
-    //
-    // ILogMessage is the lower-level event. It fires for every combat log
-    // entry the game generates, including ones the user's chat filter
-    // suppresses from the visible chat window. It also carries structured
-    // data: SourceEntity, TargetEntity, and a Parameters list (no string
-    // parsing needed). The chat-log capture in the 09:52 Tower of Zot pull
-    // showed zero DoT tick chat lines — strongly suggesting the user has
-    // continuous-damage entries filtered out client-side. LogMessage should
-    // catch them anyway.
-    //
-    // Diagnostic only for this commit: dump LogMessageId, source/target
-    // names + ObjStrIds, and the parameter list, so the next pull tells us
-    // exactly which LogMessageId(s) carry Stormbite/Caustic Bite ticks and
-    // what the parameter order is. Real attribution wires in after that.
+    // ── Log-message / chat diagnostics ────────────────────────────────────────
+    // Diagnostic only: dumps every combat-log message and chat line during an
+    // active session into the JSONL combat log so unexplained numbers can be
+    // traced back to what the game itself reported.
     private void OnLogMessage(Dalamud.Game.Chat.ILogMessage msg)
     {
         try
@@ -1332,10 +1385,7 @@ public sealed class CombatTracker : IDisposable
             var srcId   = msg.SourceEntity?.ObjStrId ?? 0;
             var tgtId   = msg.TargetEntity?.ObjStrId ?? 0;
 
-            // Parameters are unsigned-int-ish values; the damage value, action
-            // id, and similar tend to be in here. We dump up to the first 8
-            // to keep payload size sensible.
-            var sb = new System.Text.StringBuilder();
+            var sb = new StringBuilder();
             sb.Append('[');
             int n = 0;
             if (msg.Parameters != null)
@@ -1367,17 +1417,12 @@ public sealed class CombatTracker : IDisposable
         {
             if (ActiveSession == null) return;
 
-            // No filter — capture every chat type while a session is active so
-            // we can identify the exact LogKind for DoT/HoT tick lines. Filter
-            // refinement is a later step once the structure is known.
             var type        = chat.LogKind;
             var raw         = (uint)type;
             var senderText  = chat.Sender?.TextValue ?? "";
             var messageText = chat.Message?.TextValue ?? "";
 
-            // Compact payload-type list helps identify structure (e.g. is the
-            // damage value its own payload, is there a StatusPayload, etc.).
-            var sb = new System.Text.StringBuilder();
+            var sb = new StringBuilder();
             sb.Append('[');
             bool first = true;
             if (chat.Message != null)
@@ -1409,13 +1454,77 @@ public sealed class CombatTracker : IDisposable
     {
         _framework.Update             -= OnFrameworkUpdate;
         _clientState.TerritoryChanged -= OnTerritoryChanged;
-        _flyTextGui.FlyTextCreated    -= OnFlyTextCreated;
         _chatGui.ChatMessage          -= OnChatMessage;
         _chatGui.LogMessage           -= OnLogMessage;
+        _dutyState.DutyWiped          -= OnDutyWiped;
         if (ActiveSession != null) EndSession();
         _hook?.Dispose();
         _useActionHook?.Dispose();
+        _actorControlHook?.Dispose();
         _combatLog.Dispose();
         _log.Info("DamageMeter: CombatTracker disposed.");
+    }
+}
+
+/// <summary>
+/// Live view of the ActorControl traffic the tick hook sees, for
+/// <c>GET /debug/ticks</c>. Counts every category and keeps the most recent
+/// packets of the categories that carry (or might carry) DoT/HoT ticks, so the
+/// arg layout can be checked against the real wire without a debugger.
+/// Written on the game thread, read from the HTTP thread — hence the lock.
+/// </summary>
+public sealed class TickDiagnostics
+{
+    // 0x604/0x605 are the HoT/DoT tick categories and 0x6 is a death notice.
+    // 0x17 is the old HPFloatingText tick layout EorzeaCore reads — recorded
+    // so it shows up here if the server ever sends it again.
+    private static readonly HashSet<uint> Watched = new() { 0x6, 0x17, 0x604, 0x605 };
+    private const int Keep = 64;
+
+    private readonly object _gate = new();
+    private readonly Dictionary<uint, long> _counts = new();
+    private readonly Queue<(DateTime At, uint Entity, uint Cat, uint A1, uint A2, uint A3, uint A4, uint A5)> _recent = new();
+
+    public void Observe(uint entity, uint category, uint a1, uint a2, uint a3, uint a4, uint a5)
+    {
+        lock (_gate)
+        {
+            _counts[category] = _counts.GetValueOrDefault(category) + 1;
+            if (!Watched.Contains(category)) return;
+            _recent.Enqueue((DateTime.UtcNow, entity, category, a1, a2, a3, a4, a5));
+            while (_recent.Count > Keep) _recent.Dequeue();
+        }
+    }
+
+    public string ToJson(string? hookError)
+    {
+        lock (_gate)
+        {
+            var sb = new StringBuilder();
+            sb.Append("{\"hookInstalled\":").Append(hookError == null ? "true" : "false");
+            sb.Append(",\"hookError\":").Append(hookError == null ? "null" : "\"" + CombatLog.Esc(hookError) + "\"");
+            sb.Append(",\"categoryCounts\":{");
+            bool first = true;
+            foreach (var (cat, n) in _counts.OrderByDescending(kv => kv.Value))
+            {
+                if (!first) sb.Append(',');
+                first = false;
+                sb.Append("\"0x").Append(cat.ToString("X")).Append("\":").Append(n);
+            }
+            sb.Append("},\"recent\":[");
+            first = true;
+            foreach (var r in _recent.Reverse())
+            {
+                if (!first) sb.Append(',');
+                first = false;
+                sb.Append("{\"at\":\"").Append(r.At.ToString("o"))
+                  .Append("\",\"entity\":").Append(r.Entity)
+                  .Append(",\"category\":\"0x").Append(r.Cat.ToString("X"))
+                  .Append("\",\"args\":[").Append(r.A1).Append(',').Append(r.A2).Append(',')
+                  .Append(r.A3).Append(',').Append(r.A4).Append(',').Append(r.A5).Append("]}");
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
     }
 }

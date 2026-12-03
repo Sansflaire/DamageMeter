@@ -9,7 +9,7 @@ Tracks damage, healing, and other combat metrics live during any fight — solo,
 ## Features
 
 ### Live Meter View
-- Colored bars updated in real time from the in-game combat log
+- Colored bars updated in real time from the game's own combat packets
 - Sorted by selected metric (highest first)
 - Job icon + player name + @server on the left; value and % on the right
 - Hover any row for a full stat breakdown tooltip
@@ -24,6 +24,17 @@ Tracks damage, healing, and other combat metrics live during any fight — solo,
 | Overhealing | Healing wasted on full-HP targets |
 | Damage Taken | Total damage received |
 | Avoidable Dmg Taken | Damage from AoE hits that could have been avoided |
+
+### Accuracy
+- **Real DoT and HoT ticks** for everyone in the party, read from the server's tick packets — not estimated. When the server sends several DoTs on one target as a single combined tick, the amount is split between them by potency, and the parts always add up to the real number.
+- **Pets and summons** are credited to their owner; **Duty Support / Trust** NPCs count as party members.
+- **Self-heals and reflected damage** go to the right player (Holy Spirit's heal, Bloodwhetting, Vengeance-style retaliation).
+- **Potions and other items** get their own rows instead of colliding with abilities.
+- **Fights don't split when you die**: a pull ends only once the whole party is out of combat, and its timer stops at the last hit.
+- **Instance summaries** use summed combat time, so walking between packs doesn't drag DPS down.
+
+### Breakdown Popup
+Right-click a row: per-ability hits, total, per-second, average, min / max, **crit % and direct-hit %**, overheal, damage taken, and a **Deaths** tab showing the last 12 seconds before each death (every hit and heal, with HP % after each).
 
 ### Bar Colors
 Red for damage, green for healing, blue for damage taken — all fully customizable per type.

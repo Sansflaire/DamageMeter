@@ -609,7 +609,8 @@ public sealed class MainWindow : IDisposable
         ImGui.TextColored(new Vector4(0.8f, 0.8f, 0.3f, 1f), $"OHEAL {FormatNumber(c.TotalOverhealingDone)}");
         ImGui.SameLine(0, 20);
         ImGui.TextColored(new Vector4(0.5f, 0.7f, 1f,   1f), $"TAKEN {FormatNumber(c.TotalDamageTaken)}");
-        ImGui.TextDisabled($"DPS {FormatNumber((long)c.GetDps(dur))}/s   HPS {FormatNumber((long)c.GetHps(dur))}/s");
+        ImGui.TextDisabled($"DPS {FormatNumber((long)c.GetDps(dur))}/s   HPS {FormatNumber((long)c.GetHps(dur))}/s"
+                         + (c.Deaths > 0 ? $"   Deaths {c.Deaths}" : ""));
 
         ImGui.Separator();
 
@@ -628,7 +629,13 @@ public sealed class MainWindow : IDisposable
             }
             if (ImGui.BeginTabItem($"Damage Taken ({c.DamageTakenByAbility.Count})"))
             {
-                DrawAbilityTable(c.DamageTakenByAbility, c.TotalDamageTaken, dur, "DTPS", showOverheal: false);
+                DrawAbilityTable(c.DamageTakenByAbility, c.TotalDamageTaken, dur, "DTPS", showOverheal: false, showCrit: false);
+                ImGui.EndTabItem();
+            }
+            var deaths = _detailSession.Deaths.Where(d => d.EntityId == c.EntityId).ToList();
+            if (deaths.Count > 0 && ImGui.BeginTabItem($"Deaths ({deaths.Count})"))
+            {
+                DrawDeathRecaps(deaths);
                 ImGui.EndTabItem();
             }
             ImGui.EndTabBar();
@@ -639,7 +646,7 @@ public sealed class MainWindow : IDisposable
 
     private void DrawAbilityTable(
         Dictionary<uint, AbilityStats> abilities, long grandTotal,
-        double durationSeconds, string perSecLabel, bool showOverheal)
+        double durationSeconds, string perSecLabel, bool showOverheal, bool showCrit = true)
     {
         if (abilities.Count == 0) { ImGui.TextDisabled("No data recorded."); return; }
 
@@ -653,7 +660,7 @@ public sealed class MainWindow : IDisposable
                        | ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp
                        | ImGuiTableFlags.Resizable | ImGuiTableFlags.Sortable;
 
-        int colCount = showOverheal ? 8 : 7;
+        int colCount = 7 + (showOverheal ? 1 : 0) + (showCrit ? (showOverheal ? 1 : 2) : 0);
         if (!ImGui.BeginTable("##AbilityTable", colCount, tableFlags,
             new Vector2(0, 380f))) return;
 
@@ -666,6 +673,8 @@ public sealed class MainWindow : IDisposable
         ImGui.TableSetupColumn("Min",         ImGuiTableColumnFlags.WidthStretch, 0.8f);
         ImGui.TableSetupColumn("Max",         ImGuiTableColumnFlags.WidthStretch, 0.9f);
         if (showOverheal) ImGui.TableSetupColumn("Overheal", ImGuiTableColumnFlags.WidthStretch, 1.1f);
+        if (showCrit)                  ImGui.TableSetupColumn("Crit%", ImGuiTableColumnFlags.WidthStretch, 0.6f);
+        if (showCrit && !showOverheal) ImGui.TableSetupColumn("DH%",   ImGuiTableColumnFlags.WidthStretch, 0.6f);
         ImGui.TableHeadersRow();
 
         foreach (var a in sorted)
@@ -701,9 +710,48 @@ public sealed class MainWindow : IDisposable
                 else
                     ImGui.TextDisabled("-");
             }
+
+            if (showCrit)
+            {
+                // DoT/HoT ticks carry no crit/DH flags on the wire.
+                var col = showOverheal ? 8 : 7;
+                ImGui.TableSetColumnIndex(col);
+                if (a.IsTick) ImGui.TextDisabled("-"); else ImGui.TextUnformatted($"{a.CritPercent:F0}%");
+                if (!showOverheal)
+                {
+                    ImGui.TableSetColumnIndex(col + 1);
+                    if (a.IsTick) ImGui.TextDisabled("-"); else ImGui.TextUnformatted($"{a.DirectHitPercent:F0}%");
+                }
+            }
         }
 
         ImGui.EndTable();
+    }
+
+    private static void DrawDeathRecaps(List<DeathRecord> deaths)
+    {
+        if (!ImGui.BeginChild("##DeathRecaps", new Vector2(0, 380f))) { ImGui.EndChild(); return; }
+        foreach (var d in deaths)
+        {
+            var at = TimeSpan.FromMilliseconds(d.TickMs);
+            ImGui.TextColored(new Vector4(1f, 0.45f, 0.45f, 1f),
+                $"Died at {(int)at.TotalMinutes}:{at.Seconds:D2}"
+                + (string.IsNullOrEmpty(d.Killer) ? "" : $"  —  {d.Killer}"));
+            if (d.Events.Count == 0)
+            {
+                ImGui.TextDisabled("  Nothing recorded in the last 12 s.");
+            }
+            foreach (var e in d.Events)
+            {
+                var color = e.Heal ? new Vector4(0.4f, 0.9f, 0.4f, 1f) : new Vector4(1f, 0.6f, 0.6f, 1f);
+                var sign  = e.Heal ? "+" : "-";
+                ImGui.TextColored(color,
+                    $"  -{e.SecondsBefore:F1}s  {sign}{FormatNumber(e.Amount)}{(e.Crit ? "!" : "")}  " +
+                    $"{e.Ability} ({e.Source})  → {e.HpPercent}%");
+            }
+            ImGui.Spacing();
+        }
+        ImGui.EndChild();
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────

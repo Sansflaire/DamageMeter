@@ -239,6 +239,50 @@ These are two different identifiers for the same game object:
 
 **Rule:** Always use `EntityId` (uint) for game interactions. `GameObjectId` is a Dalamud abstraction.
 
+### 1.7 DoT / HoT ticks and deaths — `PacketDispatcher.HandleActorControlPacket`
+
+**Superseded everything in §9.7 (FlyText) and the DoTSimulator plan.** Since 0.3.0 the plugin reads the
+server's real ticks. See BROKEN.md #9 for why it didn't before.
+
+**Hook:** `FFXIVClientStructs.FFXIV.Client.Network.PacketDispatcher.Addresses.HandleActorControlPacket`
+(signature in `FFXIVClientStructs_decompiled/FFXIVClientStructs.FFXIV.Client.Network/PacketDispatcher.cs`).
+
+```csharp
+delegate void HandleActorControlPacket(uint entityId, uint category,
+    uint arg1, uint arg2, uint arg3, uint arg4, uint arg5, uint arg6, uint arg7, uint arg8,
+    GameObjectId targetId, bool isRecorded);   // we marshal as ulong / byte
+```
+
+| category | meaning | args |
+|----------|---------|------|
+| `0x605` (1541) | DoT tick on `entityId` | `arg1` status id (0 = combined), `arg2` amount, `arg3` source entity |
+| `0x604` (1540) | HoT tick on `entityId` | same layout |
+| `0x6` | death notice for `entityId` | — |
+
+**Sources for the layout (two independent parsers agree):**
+- Machina `Server_ActorControlCategory` → `HoT = 1540, DoT = 1541`; ACT's `ActorControl` handler formats
+  `param1` as buffId, `param2` as amount, `param3` as sourceId (`FFXIV_ACT_Plugin/decompiled/network/.../ActorControl.cs`,
+  `LogFormat.FormatNetworkDoTMessage`).
+- `Zeffuro/NativeMeters` (`NetworkCombatParser.cs`), a Dalamud plugin hooking this exact client function,
+  uses `HoT = 0x604, DoT = 0x605`, `arg1` status, `arg2` amount, `arg3` source.
+
+**Not the layout:** EorzeaCore's DmgMeter 1.0.1 reads `category == 23 (0x17)` with `arg2 = 3/4`,
+`arg3` amount, `arg4` source. That is Sapphire's `HPFloatingText` (`ActorControlType 0x17`,
+`CalcResultType 3/4`), the emulator-era layout. `GET /debug/ticks` keeps counting 0x17 so it would
+show if the server ever used it again.
+
+**Combined ticks (status id 0).** Real logs (ACT network log, 2026-06-17) had roughly as many combined
+DoT ticks as status-tagged ones. Status-tagged ticks are credited straight to `arg3`. Combined ticks are
+split between the DoTs (or HoTs) currently on the target — candidates read from
+`IBattleChara.StatusList` (`SourceId`, `StatusId`) and classified by `StatusTicks`
+(English description contains "damage over time" / "HP over time" / "regenerating HP"). Weight =
+per-tick potency × the source's learned damage-per-potency (EMA from that source's unambiguous ticks).
+The parts always sum to the server's amount. With no candidates the tick goes to `arg3` as
+"Combined DoT/HoT".
+
+**Natural regen:** out-of-combat HP regen arrives as `0x604` with status 0 and source = self. It is
+ignored because ticks never start a session and there is no regen in combat.
+
 ---
 
 ## 2. FFXIVClientStructs Types
@@ -1356,7 +1400,7 @@ These are gaps in our understanding that need to be resolved through game observ
 - **HoT bucket inflated by incoming heals.** Heal FlyText fires for every heal visible to the local player (heals on local, heals on party). Unmatched ones get credited as "Heal over Time" from local even when local isn't the healer. Visible in PvP Frontline data as ~300+ HoT hits crediting non-healer jobs. Same root cause as DoT attribution gap — needs the DoTSimulator port to fix.
 - **Rare DoT inflation from party auto-attack FlyText.** If a party member's auto-attack FlyText is visible to local and its value doesn't match any local auto-attack in the buffer, it'll be falsely credited as a local DoT tick. Bounded scope — only auto-attacks, only when "show party damage" is on.
 
-**Next step (v0.3.x):** port `FFXIV_ACT_Plugin.Parse.DoTSimulator` (decompiled, [FFXIV_ACT_Plugin/decompiled/parse/DoTSimulator.cs](FFXIV_ACT_Plugin/decompiled/parse/DoTSimulator.cs)). It tracks status applications from ActionEffect, schedules ticks on a 3-second cadence per target, and computes per-tick damage from the action's base potency × source stats (Crit / Det / DH / SpellSpeed). That gives per-DoT-per-caster attribution to any party member who applied a status. Big port, ~1000 lines incl. helpers, but the source map is now local.
+**Resolved in 0.3.0 — see §1.7.** The FlyText path and the simulator are gone; real ticks are read from ActorControl. Original plan kept for history: port `FFXIV_ACT_Plugin.Parse.DoTSimulator` (decompiled, [FFXIV_ACT_Plugin/decompiled/parse/DoTSimulator.cs](FFXIV_ACT_Plugin/decompiled/parse/DoTSimulator.cs)). It tracks status applications from ActionEffect, schedules ticks on a 3-second cadence per target, and computes per-tick damage from the action's base potency × source stats (Crit / Det / DH / SpellSpeed). That gives per-DoT-per-caster attribution to any party member who applied a status. Big port, ~1000 lines incl. helpers, but the source map is now local.
 
 ### 9.8 Crit / Direct-Hit Statistics Not Surfaced
 
