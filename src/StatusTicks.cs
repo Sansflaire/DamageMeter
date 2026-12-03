@@ -7,80 +7,21 @@ using Dalamud.Plugin.Services;
 namespace DamageMeter;
 
 /// <summary>
-/// Classifies Status rows as damage-over-time / heal-over-time and supplies a
-/// per-tick potency weight. Only used to SPLIT a combined server tick
-/// (ActorControl 0x17 with status id 0) between the DoTs/HoTs on the target —
-/// the total credited always equals the amount the server sent.
+/// Classifies Status rows as damage-over-time / heal-over-time and supplies the
+/// per-tick potency. Used to SPLIT a combined server tick (status id 0) between
+/// the DoTs/HoTs on the target — the total credited always equals the amount the
+/// server sent.
 ///
-/// Classification reads the English Status description, same approach as the
-/// EorzeaCore meter: every DoT says "damage over time", every HoT says "HP over
-/// time" or "regenerating HP". The potency table is keyed by the English status
-/// name (locale-independent because we always read the English sheet).
-/// Unlisted statuses fall back to <see cref="DefaultPotency"/>; the split is
-/// still exact in total, only the share between unlisted statuses is even.
+/// Potencies come from <see cref="PotencyData"/>, generated from the definitions
+/// FFXIV_ACT_Plugin uses for its own DoT simulation, so shares line up with ACT.
+/// Statuses missing there fall back to the English description ("damage over
+/// time" / "HP over time" / "regenerating HP") with <see cref="DefaultPotency"/>.
 /// </summary>
 internal sealed class StatusTicks
 {
     public enum TickKind : byte { None = 0, Dot = 1, Hot = 2 }
 
     private const float DefaultPotency = 50f;
-
-    // Per-tick potencies (Dawntrail values where known). Matching is on the
-    // English Status name, case-insensitive.
-    private static readonly Dictionary<string, float> TickPotency = new(StringComparer.OrdinalIgnoreCase)
-    {
-        // Healers — DoTs
-        ["Dia"]                   = 75f,
-        ["Aero"]                  = 30f,
-        ["Aero II"]               = 50f,
-        ["Biolysis"]              = 75f,
-        ["Bio"]                   = 20f,
-        ["Bio II"]                = 40f,
-        ["Miasma"]                = 20f,
-        ["Combust III"]           = 70f,
-        ["Combust II"]            = 60f,
-        ["Combust"]               = 40f,
-        ["Eukrasian Dosis III"]   = 75f,
-        ["Eukrasian Dosis II"]    = 60f,
-        ["Eukrasian Dosis"]       = 40f,
-        ["Eukrasian Dyskrasia"]   = 40f,
-        // Casters / ranged / melee — DoTs
-        ["High Thunder"]          = 60f,
-        ["High Thunder II"]       = 40f,
-        ["Thunder III"]           = 50f,
-        ["Thunder IV"]            = 35f,
-        ["Thunder II"]            = 30f,
-        ["Thunder"]               = 35f,
-        ["Stormbite"]             = 25f,
-        ["Caustic Bite"]          = 20f,
-        ["Windbite"]              = 15f,
-        ["Venomous Bite"]         = 15f,
-        ["Higanbana"]             = 50f,
-        ["Chaotic Spring"]        = 45f,
-        ["Chaos Thrust"]          = 40f,
-        ["Bioblaster"]            = 50f,
-        ["Sonic Break"]           = 60f,
-        ["Bow Shock"]             = 60f,
-        ["Circle of Scorn"]       = 30f,
-        // HoTs
-        ["Regen"]                 = 250f,
-        ["Medica II"]             = 150f,
-        ["Medica III"]            = 175f,
-        ["Aspected Benefic"]      = 250f,
-        ["Aspected Helios"]       = 150f,
-        ["Helios Conjunction"]    = 175f,
-        ["Wheel of Fortune"]      = 100f,
-        ["Opposition"]            = 100f,
-        ["Whispering Dawn"]       = 80f,
-        ["Angel's Whisper"]       = 80f,
-        ["Physis"]                = 100f,
-        ["Physis II"]             = 130f,
-        ["Kerakeia"]              = 100f,
-        ["Aurora"]                = 200f,
-        ["Knight's Resolve"]      = 250f,
-        ["Crest of Time Returned"]= 50f,
-        ["Everlasting Flight"]    = 100f,
-    };
 
     private readonly IDataManager _data;
     private readonly IPluginLog   _log;
@@ -122,23 +63,29 @@ internal sealed class StatusTicks
     private (TickKind Kind, float Potency) Classify(uint statusId)
     {
         if (_classified.TryGetValue(statusId, out var hit)) return hit;
-        var result = (TickKind.None, 0f);
-        try
+        (TickKind, float) result = (TickKind.None, 0f);
+        if (PotencyData.Ticks.TryGetValue(statusId, out var known))
         {
-            var row = _data.GetExcelSheet<Lumina.Excel.Sheets.Status>(ClientLanguage.English)?.GetRowOrDefault(statusId);
-            if (row != null)
-            {
-                var desc = row.Value.Description.ExtractText();
-                var kind =
-                    desc.Contains("damage over time", StringComparison.OrdinalIgnoreCase) ? TickKind.Dot :
-                    desc.Contains("HP over time", StringComparison.OrdinalIgnoreCase)
-                        || desc.Contains("regenerating HP", StringComparison.OrdinalIgnoreCase) ? TickKind.Hot :
-                    TickKind.None;
-                if (kind != TickKind.None)
-                    result = (kind, TickPotency.GetValueOrDefault(row.Value.Name.ExtractText(), DefaultPotency));
-            }
+            result = (known.Kind, known.Potency);
         }
-        catch (Exception ex) { _log.Debug($"DamageMeter: status classify {statusId} — {ex.Message}"); }
+        else
+        {
+            try
+            {
+                var row = _data.GetExcelSheet<Lumina.Excel.Sheets.Status>(ClientLanguage.English)?.GetRowOrDefault(statusId);
+                if (row != null)
+                {
+                    var desc = row.Value.Description.ExtractText();
+                    var kind =
+                        desc.Contains("damage over time", StringComparison.OrdinalIgnoreCase) ? TickKind.Dot :
+                        desc.Contains("HP over time", StringComparison.OrdinalIgnoreCase)
+                            || desc.Contains("regenerating HP", StringComparison.OrdinalIgnoreCase) ? TickKind.Hot :
+                        TickKind.None;
+                    if (kind != TickKind.None) result = (kind, DefaultPotency);
+                }
+            }
+            catch (Exception ex) { _log.Debug($"DamageMeter: status classify {statusId} — {ex.Message}"); }
+        }
         _classified[statusId] = result;
         return result;
     }

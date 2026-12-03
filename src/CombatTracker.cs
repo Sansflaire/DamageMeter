@@ -206,10 +206,28 @@ public sealed class CombatTracker : IDisposable
     private DateTime? _outOfCombatSinceUtc;
 
     // ── Combined-tick split ───────────────────────────────────────────────────
-    // Per-source damage per potency point, learned from ticks whose source and
-    // status are unambiguous. Weights a combined tick so a stronger player's
-    // DoT takes a bigger share than the raw potency ratio alone would give.
-    private readonly Dictionary<uint, double> _tickStrength = new();
+    // Each player's damage per potency point, measured from their own direct
+    // hits (crit/DH normalised out), plus their observed crit/DH rates. A
+    // combined tick is split by each DoT's expected tick:
+    //     tick potency × damage-per-potency × expected crit/DH multiplier
+    // which is what ACT simulates per DoT — except here the parts are scaled
+    // to sum to the real server amount. Kept across pulls (stats don't change
+    // mid-instance); reset on zone change because level sync can.
+    private sealed class Calibration
+    {
+        public double PerPotencySum;
+        public int    Samples;
+        public int    Hits, Crits, DirectHits;
+        public double PerPotency => Samples > 0 ? PerPotencySum / Samples : 0;
+        public double ExpectedMultiplier =>
+            Hits == 0 ? 1.0
+            : (1 + (double)Crits / Hits * (CritMultiplier - 1)) * (1 + (double)DirectHits / Hits * (DirectHitMultiplier - 1));
+    }
+    private readonly Dictionary<uint, Calibration> _calibration = new();
+    // Approximate at endgame stats; only the ratio between players matters and
+    // the same constant is divided out and multiplied back in.
+    private const double CritMultiplier      = 1.55;
+    private const double DirectHitMultiplier = 1.25;
 
     // ── Death recap ───────────────────────────────────────────────────────────
     private const int    RecapEventsKept   = 16;
@@ -372,6 +390,7 @@ public sealed class CombatTracker : IDisposable
         // A fight can't span zones. Close it before summarising so the last
         // pull of the instance is included.
         if (ActiveSession != null) EndSession();
+        _calibration.Clear();
         try   { TryCreateInstanceSummary(); }
         catch (Exception ex) { _log.Error($"DamageMeter: Instance summary error — {ex.Message}"); }
         _instanceEnterTime = DateTime.UtcNow;
@@ -501,7 +520,6 @@ public sealed class CombatTracker : IDisposable
         if (ActiveSession != null) return;       // guard against double start
         _recap.Clear();
         _deadState.Clear();
-        _tickStrength.Clear();
         _outOfCombatSinceUtc = null;
         var zone    = GetZoneName();
         var now     = DateTime.UtcNow;
@@ -753,6 +771,8 @@ public sealed class CombatTracker : IDisposable
                     else if (targetId != casterEntityId)
                     {
                         // Self-targeted Damage entries (Recuperate & co.) are not damage dealt.
+                        if (!isItem && t == 0)
+                            Calibrate(casterEntityId, rawActionId, targetId, value, isCritical, isDirectHit);
                         RecordDamage(casterData, targetId, targetData, abilityId, abilityName,
                             value, isCritical, isDirectHit, tick: false, aoe: isAoe, tickMs, casterLabel);
                     }
@@ -827,7 +847,6 @@ public sealed class CombatTracker : IDisposable
 
         if (statusId != 0)
         {
-            LearnTickStrength(sourceId, statusId, amount);
             CreditTick(session, sourceId, targetId, statusId, amount, heal, tickMs);
             return;
         }
@@ -843,7 +862,6 @@ public sealed class CombatTracker : IDisposable
         }
         if (shares.Count == 1)
         {
-            LearnTickStrength(shares[0].Source, shares[0].Status, amount);
             CreditTick(session, shares[0].Source, targetId, shares[0].Status, amount, heal, tickMs);
             return;
         }
@@ -869,7 +887,7 @@ public sealed class CombatTracker : IDisposable
 
         foreach (var st in target.StatusList)
         {
-            if (st == null || st.StatusId == 0) continue;
+            if (st == null || st.StatusId == 0 || st.RemainingTime <= 0) continue;
             var src = st.SourceId;
             if (src == 0 || src == NoOwnerSentinel) continue;
             var potency = _statusTicks.Weight(st.StatusId, heal);
@@ -878,27 +896,67 @@ public sealed class CombatTracker : IDisposable
         }
         if (list.Count < 2) return list;
 
-        // Scale each share by how hard its caster's ticks have been hitting.
-        // Unknown casters get the mean of the known ones (or 1 if none known).
+        // Expected tick per DoT = potency × caster's damage per potency × the
+        // caster's expected crit/DH multiplier. Casters with no measurement yet
+        // get the mean of the measured ones, so they fall back to potency alone.
         double known = 0; int knownCount = 0;
         foreach (var c in list)
-            if (_tickStrength.TryGetValue(c.Source, out var k)) { known += k; knownCount++; }
+            if (_calibration.TryGetValue(c.Source, out var k) && k.Samples > 0)
+            { known += k.PerPotency * k.ExpectedMultiplier; knownCount++; }
         var fallback = knownCount > 0 ? known / knownCount : 1.0;
         for (int i = 0; i < list.Count; i++)
         {
-            var strength = _tickStrength.TryGetValue(list[i].Source, out var k) ? k : fallback;
+            var strength = _calibration.TryGetValue(list[i].Source, out var k) && k.Samples > 0
+                ? k.PerPotency * k.ExpectedMultiplier
+                : fallback;
             list[i] = (list[i].Source, list[i].Status, list[i].Weight * strength);
         }
         return list;
     }
 
-    private void LearnTickStrength(uint sourceId, uint statusId, long amount)
+    /// <summary>JSON for <c>GET /debug/calibration</c>. Called from the HTTP
+    /// thread; a torn read of these counters is harmless for a debug view.</summary>
+    public string CalibrationJson()
     {
-        if (sourceId == 0 || sourceId == NoOwnerSentinel) return;
-        var potency = _statusTicks.Potency(statusId);
-        if (potency <= 0) return;
-        var s = amount / (double)potency;
-        _tickStrength[sourceId] = _tickStrength.TryGetValue(sourceId, out var old) ? old * 0.8 + s * 0.2 : s;
+        var sb = new StringBuilder("{\"potencySourceCommit\":\"" + PotencyData.SourceCommit + "\",\"casters\":[");
+        bool first = true;
+        foreach (var (id, c) in _calibration.ToArray())
+        {
+            if (!first) sb.Append(',');
+            first = false;
+            var name = _objectTable.SearchByEntityId(id)?.Name.TextValue ?? "";
+            sb.Append("{\"entityId\":").Append(id)
+              .Append(",\"name\":\"").Append(CombatLog.Esc(name))
+              .Append("\",\"samples\":").Append(c.Samples)
+              .Append(",\"damagePerPotency\":").Append(c.PerPotency.ToString("F2", System.Globalization.CultureInfo.InvariantCulture))
+              .Append(",\"critRate\":").Append((c.Hits > 0 ? (double)c.Crits / c.Hits : 0).ToString("F3", System.Globalization.CultureInfo.InvariantCulture))
+              .Append(",\"directHitRate\":").Append((c.Hits > 0 ? (double)c.DirectHits / c.Hits : 0).ToString("F3", System.Globalization.CultureInfo.InvariantCulture))
+              .Append(",\"expectedMultiplier\":").Append(c.ExpectedMultiplier.ToString("F3", System.Globalization.CultureInfo.InvariantCulture))
+              .Append('}');
+        }
+        return sb.Append("]}").ToString();
+    }
+
+    /// <summary>Feed one direct hit into its caster's damage-per-potency
+    /// measurement. Only first-target hits of actions with a single known
+    /// potency, from player characters, on targets that survive the hit.</summary>
+    private void Calibrate(uint casterId, uint actionId, uint targetId, long value, bool crit, bool directHit)
+    {
+        if (!PotencyData.ActionPotency.TryGetValue(actionId, out var potency) || potency <= 0) return;
+        if (_objectTable.SearchByEntityId(casterId) is not IPlayerCharacter) return;
+        if (IsKillingBlow(targetId, value)) return;   // capped at remaining HP
+
+        if (!_calibration.TryGetValue(casterId, out var c))
+            _calibration[casterId] = c = new Calibration();
+        c.Hits++;
+        if (crit)      c.Crits++;
+        if (directHit) c.DirectHits++;
+
+        double normal = value;
+        if (crit)      normal /= CritMultiplier;
+        if (directHit) normal /= DirectHitMultiplier;
+        c.PerPotencySum += normal / potency;
+        c.Samples++;
     }
 
     private void CreditTick(CombatSession session, uint sourceId, uint targetId, uint statusId,

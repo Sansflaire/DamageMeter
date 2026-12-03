@@ -274,10 +274,14 @@ show if the server ever used it again.
 **Combined ticks (status id 0).** Real logs (ACT network log, 2026-06-17) had roughly as many combined
 DoT ticks as status-tagged ones. Status-tagged ticks are credited straight to `arg3`. Combined ticks are
 split between the DoTs (or HoTs) currently on the target — candidates read from
-`IBattleChara.StatusList` (`SourceId`, `StatusId`) and classified by `StatusTicks`
-(English description contains "damage over time" / "HP over time" / "regenerating HP"). Weight =
-per-tick potency × the source's learned damage-per-potency (EMA from that source's unambiguous ticks).
-The parts always sum to the server's amount. With no candidates the tick goes to `arg3` as
+`IBattleChara.StatusList` (`SourceId`, `StatusId`, `RemainingTime > 0`). Kind and per-tick potency
+come from `PotencyData.Ticks`, generated from FFXIV_ACT_Plugin's `Definitions` (BROKEN.md #10);
+statuses missing there fall back to the English description with potency 50. Weight = potency ×
+the caster's damage per potency (mean of their first-target direct hits of single-potency actions,
+crit ÷1.55 and DH ÷1.25 normalised out; `GET /debug/calibration`) × their expected crit/DH
+multiplier. The parts always sum to the server's amount. ACT instead simulates each DoT's tick
+from caster stats and does not constrain the sum, so per-player DoT totals can still differ a few %.
+Observed 2026-12-03 in The Aitiascope: essentially every DoT tick was combined (1 tagged of 30). With no candidates the tick goes to `arg3` as
 "Combined DoT/HoT".
 
 **Natural regen:** out-of-combat HP regen arrives as `0x604` with status 0 and source = self. It is

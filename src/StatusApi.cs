@@ -28,6 +28,7 @@ namespace DamageMeter;
 ///   GET /history/{id}/deaths              → death recaps from a stored session
 ///   GET /session/deaths                   → death recaps from the active session
 ///   GET /debug/ticks                      → DoT/HoT tick hook state + recent ActorControl traffic
+///   GET /debug/calibration                → per-player damage-per-potency used to split combined DoT ticks
 ///   GET /config                           → all configuration values + per-meter bar colors
 ///   GET /get/all                          → alias for /config (matches FFXIV-TV convention)
 ///
@@ -130,6 +131,7 @@ internal sealed class StatusApi : IDisposable
                 "/history"                     => BuildHistory(),
                 "/config" or "/get/all" or "/get" => BuildConfig(),
                 "/debug/ticks"                 => Tracker.TickDiagnostics.ToJson(Tracker.TickHookError),
+                "/debug/calibration"           => Tracker.CalibrationJson(),
                 _                              => null,
             };
 
