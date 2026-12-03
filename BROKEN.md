@@ -1,22 +1,22 @@
 # DamageMeter — Catalog of Things I Broke
 
-Trist's standing order: **every time I (Claude) break something, mess something up,
+Sansflaire's standing order: **every time I (Claude) break something, mess something up,
 ship a bad fix, or hand him bad instructions, log it here**. Then read this file
 before every change, build, commit, push, or "this is fixed" claim in this repo —
 no exceptions. The file grows, never shrinks.
 
 The point isn't punishment, it's preventing repeats. Each entry must answer:
-1. **What happened** — concrete symptom Trist or a user saw.
+1. **What happened** — concrete symptom Sansflaire or a user saw.
 2. **Why it happened** — the actual root cause, not the surface explanation.
 3. **How to never repeat it** — the rule, check, or habit that catches it next time.
 
 ---
 
-## 1. Told Trist to type `/xlrestart` — shut his game down
+## 1. Told Sansflaire to type `/xlrestart` — shut his game down
 
 **Date:** 2026-06-15
 
-**What:** After deploying a DamageMeter rebuild I told Trist "type `/xlrestart`
+**What:** After deploying a DamageMeter rebuild I told Sansflaire "type `/xlrestart`
 DamageMeter" so the new DLL would load. The command tore the whole game/Dalamud
 session down rather than reloading just the dev plugin.
 
@@ -25,12 +25,12 @@ actual scope. There is already global guidance to prefer per-plugin reload
 mechanisms; I ignored it and reached for the heaviest hammer.
 
 **Rule going forward** (also written into `~/.claude/CLAUDE.md` and project
-memory): **never** instruct Trist to type `/xlrestart`. To reload a dev plugin
+memory): **never** instruct Sansflaire to type `/xlrestart`. To reload a dev plugin
 after a rebuild, suggest in order:
 1. Wait — Dalamud often hot-reloads dev plugins on DLL change.
 2. `/xlplugins` → find the plugin → Disable, then Enable.
 3. `/xldev` Plugins panel → per-plugin reload button.
-4. If a full Dalamud restart is genuinely required, ask Trist to close and
+4. If a full Dalamud restart is genuinely required, ask Sansflaire to close and
    reopen XIVLauncher himself; do not write the command in chat.
 
 ---
@@ -160,7 +160,7 @@ in the combat log and in ACT (which reads packets directly)*. So FlyText is
 "the things the player can see floating on screen," not "everything that
 deals damage." Treating it as a damage source was structurally wrong.
 
-I then doubled down by telling Trist "your pop-up setting is off" — but
+I then doubled down by telling Sansflaire "your pop-up setting is off" — but
 that's just the symptom. The fix isn't to push his game settings around; the
 fix is to stop using a display-layer event for combat-data capture.
 
@@ -187,7 +187,7 @@ fix is to stop using a display-layer event for combat-data capture.
 **Date:** shipped 2026-06-15 (the same commit that added per-DoT attribution),
 diagnosed 2026-06-15.
 
-**What:** Trist's 13-second test pull showed Stormbite total = 20,958 and
+**What:** Sansflaire's 13-second test pull showed Stormbite total = 20,958 and
 Caustic Bite total = 20,027 in the meter, both higher than reality. ACT
 showed Stormbite initial = 11,131 (one direct hit) and Caustic Bite initial
 = 13,791 (one direct hit). The extra 9,827 on Stormbite and 6,236 on Caustic
@@ -223,3 +223,38 @@ credited them to the oldest active DoT.
   to fix v0.2.9's inflation, then immediately added a per-DoT fallback
   that re-introduced inflation in a different shape. The next reviewer
   (future-me) should ask "what does this do when the input is wrong?"
+
+---
+
+## 8. Build target only copied managed `SkiaSharp.dll`, not native `libSkiaSharp.dll` — plugin failed to load
+
+**Date:** 2026-07-25
+
+**What:** Plugin refused to load with
+`Error while loading DamageMeter, failed to bind and call the plugin constructor`.
+Stack trace pointed to `MeterCanvas..ctor` line 138 — the field initializer
+`private readonly SKPaint _p = new() { ... }`. The managed SkiaSharp assembly
+resolved fine but the `SKPaint` constructor throws when the native
+`libSkiaSharp.dll` P/Invoke target isn't discoverable next to the managed DLL.
+
+**Why:** The `CopyToDevPlugins` MSBuild target in `DamageMeter.csproj` only
+copied `$(OutputPath)SkiaSharp.dll` (managed) to the plugin folder. The native
+`libSkiaSharp.dll` lives at `$(OutputPath)runtimes\win-x64\native\` — Dalamud
+loads plugin DLLs from the plugin folder directly, so the `runtimes\...\native`
+convention is NOT probed, and the native P/Invoke fails at first Skia call.
+The plugin folder had `SkiaSharp.dll` but no `libSkiaSharp.dll` anywhere, so
+`SKPaint`'s ctor threw and the whole plugin ctor blew up.
+
+**Rule going forward:**
+- **Any plugin that references a NuGet package with a native `runtimes/<rid>/native/`
+  payload MUST copy the native binaries to the plugin folder alongside the
+  managed DLL.** SkiaSharp, SQLitePCLRaw, gRPC, MagickImage, etc. all fall into
+  this trap. Dalamud does not honor NuGet's runtimes probing convention for
+  dev plugins loaded from a flat folder.
+- The csproj `AfterTargets="Build"` copy step now includes:
+  `$(OutputPath)runtimes\win-x64\native\libSkiaSharp.dll` → plugin folder.
+- **Verify next to the plugin DLL after every Release build**: `ls devPlugins/DamageMeter/`
+  should show `libSkiaSharp.dll` alongside `SkiaSharp.dll`. If either is missing,
+  the plugin will refuse to load with the constructor-invocation error above.
+- If a future build target adds a new SkiaSharp-adjacent native (e.g. HarfBuzz
+  for text shaping), copy it the same way — the failure mode is identical.

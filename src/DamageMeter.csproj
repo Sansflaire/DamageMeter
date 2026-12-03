@@ -28,9 +28,17 @@
     <Copy SourceFiles="$(TargetPath)"
           DestinationFolder="$(APPDATA)\XIVLauncher\devPlugins\DamageMeter\"
           OverwriteReadOnlyFiles="true" />
+    <Copy SourceFiles="$(OutputPath)DamageMeter.json"
+          DestinationFolder="$(APPDATA)\XIVLauncher\devPlugins\DamageMeter\"
+          OverwriteReadOnlyFiles="true"
+          Condition="Exists('$(OutputPath)DamageMeter.json')" />
     <Copy SourceFiles="$(OutputPath)SkiaSharp.dll"
           DestinationFolder="$(APPDATA)\XIVLauncher\devPlugins\DamageMeter\"
           OverwriteReadOnlyFiles="true"
           Condition="Exists('$(OutputPath)SkiaSharp.dll')" />
+    <Copy SourceFiles="$(OutputPath)runtimes\win-x64\native\libSkiaSharp.dll"
+          DestinationFolder="$(APPDATA)\XIVLauncher\devPlugins\DamageMeter\"
+          OverwriteReadOnlyFiles="true"
+          Condition="Exists('$(OutputPath)runtimes\win-x64\native\libSkiaSharp.dll')" />
   </Target>
 </Project>

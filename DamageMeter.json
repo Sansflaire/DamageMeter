@@ -2,10 +2,10 @@
   "Author": "Sansflaire",
   "Name": "Damage Meter",
   "InternalName": "DamageMeter",
-  "Punchline": "Real-time combat damage/healing meter for FFXIV.",
+  "AssemblyVersion": "0.2.8.0",
   "Description": "Tracks damage dealt, healing done, DPS, HPS, overhealing, damage taken, and more in real time for you and your party. Stores up to 20 recent combat sessions automatically, with manual save slots for encounters you want to keep. Fully configurable display, bar colors, and window styles.",
   "ApplicableVersion": "any",
-  "DalamudApiLevel": 15,
+  "RepoUrl": "https://github.com/Sansflaire/DamageMeter",
   "Tags": [
     "combat",
     "utility",
@@ -13,5 +13,11 @@
     "dps",
     "parsing"
   ],
-  "AssemblyVersion": "0.2.5"
+  "DalamudApiLevel": 15,
+  "LoadRequiredState": 0,
+  "LoadSync": false,
+  "CanUnloadAsync": false,
+  "LoadPriority": 0,
+  "Punchline": "Real-time combat damage/healing meter for FFXIV.",
+  "AcceptsFeedback": true
 }
