@@ -1,6 +1,6 @@
 <Project Sdk="Dalamud.NET.Sdk/15.0.0">
   <PropertyGroup>
-    <Version>0.2.8</Version>
+    <Version>0.3.0</Version>
     <AssemblyName>DamageMeter</AssemblyName>
     <RootNamespace>DamageMeter</RootNamespace>
     <ImplicitUsings>disable</ImplicitUsings>
@@ -21,6 +21,14 @@
   <ItemGroup>
     <PackageReference Include="SkiaSharp"                    Version="3.118.0-preview.1.2" />
     <PackageReference Include="SkiaSharp.NativeAssets.Win32" Version="3.118.0-preview.1.2" />
+  </ItemGroup>
+
+  <!-- Also place the win-x64 native libSkiaSharp.dll at the output ROOT so the
+       release zip carries it next to DamageMeter.dll. Dalamud loads plugins from
+       a flat folder and does not reliably probe runtimes/<rid>/native (BROKEN.md #8). -->
+  <ItemGroup>
+    <None Include="$(NuGetPackageRoot)skiasharp.nativeassets.win32\3.118.0-preview.1.2\runtimes\win-x64\native\libSkiaSharp.dll"
+          Link="libSkiaSharp.dll" CopyToOutputDirectory="PreserveNewest" Visible="false" />
   </ItemGroup>
 
   <!-- Auto-copy DLL + SkiaSharp to devPlugins after Debug build (local dev only) -->
