@@ -283,6 +283,19 @@ public sealed class CombatTracker : IDisposable
 
         LoadStore();
 
+        // Startup sweep: trim combat_logs/ to the newest CombatLogKeep files.
+        // Off the load path — the first run after 0.3.1 deletes ~16k files.
+        System.Threading.Tasks.Task.Run(() =>
+        {
+            try
+            {
+                var (files, bytes) = _combatLog.Prune(_config.CombatLogKeep);
+                _log.Info($"DamageMeter: combat log cleanup removed {files} file(s), {bytes / 1048576.0:F1} MB " +
+                          $"(keeping newest {_config.CombatLogKeep} + saved/).");
+            }
+            catch (Exception ex) { _log.Warning($"DamageMeter: combat log cleanup failed — {ex.Message}"); }
+        });
+
         unsafe
         {
             var addr = ActionEffectHandler.Addresses.Receive.Value;
@@ -565,6 +578,8 @@ public sealed class CombatTracker : IDisposable
         }
 
         _combatLog.EndSession();
+        try { _combatLog.Prune(_config.CombatLogKeep); }
+        catch (Exception ex) { _log.Warning($"DamageMeter: combat log prune failed — {ex.Message}"); }
         _recap.Clear();
         _deadState.Clear();
         _log.Info($"DamageMeter: Combat ended — {ActiveSession.Id} ({ActiveSession.FormattedDuration})");
@@ -1350,7 +1365,17 @@ public sealed class CombatTracker : IDisposable
         Store.SavedSessions.Add(session);
         Store.TempSessions.Remove(session);
         SaveStore();
+        // A session worth keeping keeps its replay log too.
+        try { KeepLog(session); } catch (Exception ex) { _log.Warning($"DamageMeter: keep log failed — {ex.Message}"); }
     }
+
+    // ── Combat log retention ──────────────────────────────────────────────────
+    /// <summary>Move a session's combat log to combat_logs/saved/ so retention
+    /// never deletes it. Returns "saved", "pending" (fight still running — moved
+    /// when it ends), "already" or "missing".</summary>
+    public string KeepLog(CombatSession session) => _combatLog.KeepLog(session.Id);
+    public bool   IsLogKept(CombatSession session) => _combatLog.IsKept(session.Id);
+    public bool   HasLog(CombatSession session)    => _combatLog.HasLog(session.Id);
 
     public void DeleteSession(CombatSession session)
     {

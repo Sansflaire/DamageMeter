@@ -73,6 +73,9 @@ public sealed class Configuration : IPluginConfiguration
     // ── History ────────────────────────────────────────────────────────────────
     /// Maximum number of temporary (auto) sessions to keep before pruning oldest.
     public int MaxTempHistory { get; set; } = 20;
+    /// Combat logs (combat_logs/*.jsonl) kept before the oldest is deleted.
+    /// Logs the user keeps are moved to combat_logs/saved/ and never pruned.
+    public int CombatLogKeep { get; set; } = 10;
 
     // ── Internal ──────────────────────────────────────────────────────────────
     public void MigrateIfNeeded()

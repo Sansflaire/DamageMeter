@@ -45,6 +45,9 @@ namespace DamageMeter;
 ///
 ///   GET /action/session/save?id={id}     → move a temp session to saved
 ///   GET /action/session/delete?id={id}   → delete a session (temp or saved)
+///   GET /action/log/keep?id={id}         → keep that session's combat log forever (combat_logs/saved/)
+///   GET /action/log/keep-current         → keep the log of the fight in progress
+///   GET /set/combatlogkeep?v=10          → combat logs kept before pruning (1 – 50)
 ///
 ///   GET /meter/image                     → current meter canvas as PNG (image/png)
 /// </summary>
@@ -198,6 +201,8 @@ internal sealed class StatusApi : IDisposable
         {
             "/action/session/save"   when q.TryGetValue("id", out var sid) => ActionSaveSession(sid),
             "/action/session/delete" when q.TryGetValue("id", out var did) => ActionDeleteSession(did),
+            "/action/log/keep"       when q.TryGetValue("id", out var kid) => ActionKeepLog(kid),
+            "/action/log/keep-current" => ActionKeepCurrentLog(),
             _ => "{\"error\":\"unknown action or missing parameter\"}"
         };
     }
@@ -209,6 +214,20 @@ internal sealed class StatusApi : IDisposable
         if (session.IsSaved) return "{\"saved\":true,\"alreadySaved\":true}";
         Tracker.SaveSession(session);
         return "{\"saved\":true,\"alreadySaved\":false}";
+    }
+
+    private string ActionKeepLog(string id)
+    {
+        var session = FindSession(id);
+        if (session == null) return "{\"error\":\"session not found\"}";
+        return $"{{\"log\":{Q(Tracker.KeepLog(session))}}}";
+    }
+
+    private string ActionKeepCurrentLog()
+    {
+        var a = Tracker.ActiveSession;
+        if (a == null) return "{\"error\":\"no active fight\"}";
+        return $"{{\"log\":{Q(Tracker.KeepLog(a))}}}";
     }
 
     private string ActionDeleteSession(string id)
@@ -264,6 +283,11 @@ internal sealed class StatusApi : IDisposable
             case "/set/rowheight":
                 if (TryFloatQ(q, "v", out float rh)) { c.RowHeight = Math.Clamp(rh, 16f, 40f); Save(); }
                 return $"{{\"rowHeight\":{F(c.RowHeight)}}}";
+
+            case "/set/combatlogkeep":
+                if (q.TryGetValue("v", out var clkStr) && int.TryParse(clkStr, out int clk))
+                { c.CombatLogKeep = Math.Clamp(clk, 1, 50); Save(); }
+                return $"{{\"combatLogKeep\":{c.CombatLogKeep}}}";
 
             case "/set/maxtemphistory":
                 if (q.TryGetValue("v", out var mthStr) && int.TryParse(mthStr, out int maxH))
@@ -367,6 +391,7 @@ internal sealed class StatusApi : IDisposable
           "opacity": {{F(c.Opacity)}},
           "rowHeight": {{F(c.RowHeight)}},
           "maxTempHistory": {{c.MaxTempHistory}},
+          "combatLogKeep": {{c.CombatLogKeep}},
           "windowStyle": {{Q(c.Style.ToString())}},
           "barColors": [{{barColors}}]
         }

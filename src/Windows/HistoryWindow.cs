@@ -60,6 +60,15 @@ public sealed class HistoryWindow : IDisposable
     // ── Header ────────────────────────────────────────────────────────────────
     private void DrawHeader()
     {
+        var active = Tracker.ActiveSession;
+        if (active != null)
+        {
+            if (Tracker.IsLogKept(active))
+                ImGui.TextDisabled("Current fight's log will be kept.");
+            else if (ImGui.SmallButton("Keep current fight's log"))
+                Tracker.KeepLog(active);
+        }
+
         ImGui.Checkbox("Recent", ref _showTemp);
         ImGui.SameLine();
         ImGui.Checkbox("Saved", ref _showSaved);
@@ -152,6 +161,19 @@ public sealed class HistoryWindow : IDisposable
                         Tracker.SaveSession(s);
                         _selectedIndex = -1;
                     }
+                }
+
+                // Replay log retention: only the newest few are kept unless kept here.
+                if (Tracker.IsLogKept(s))
+                {
+                    ImGui.SameLine();
+                    ImGui.TextDisabled("log kept");
+                }
+                else if (Tracker.HasLog(s))
+                {
+                    ImGui.SameLine();
+                    if (ImGui.SmallButton($"Keep log##keeplog_{idx}"))
+                        Tracker.KeepLog(s);
                 }
 
                 ImGui.SameLine();

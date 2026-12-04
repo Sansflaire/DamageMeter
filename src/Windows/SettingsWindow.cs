@@ -236,6 +236,15 @@ public sealed class SettingsWindow : IDisposable
             Save();
         }
 
+        var keepLogs = Config.CombatLogKeep;
+        ImGui.SetNextItemWidth(150);
+        if (ImGui.SliderInt("Combat logs kept", ref keepLogs, 1, 50))
+        {
+            Config.CombatLogKeep = keepLogs;
+            Save();
+        }
+        ImGui.TextDisabled("Older replay logs are deleted. \"Keep log\" in History (or saving a session) keeps one forever.");
+
         ImGui.Spacing();
         ImGui.TextColored(new Vector4(0.7f, 0.7f, 0.7f, 1f),
             $"Stored: {_plugin.Tracker.Store.TempSessions.Count} recent, " +
