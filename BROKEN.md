@@ -378,3 +378,25 @@ a party the opener is usually the tank's, so anything before your own first hit 
   Support NPCs) — `IsPartyDamage` / `IsInParty`. That is what ACT treats as the encounter start.
 - When checking a start/end fix, compare against ACT's first and last line-21/22/24 timestamps
   *and* each player's direct total; a missing opener shows up as one player short by one hit.
+
+---
+
+## 13. Limit Break detection compared ActionCategory to the wrong row id — every LB went to its caster
+
+**Date:** the check predates 0.3.0; found 2026-12-04 comparing The Ageless Necropolis against ACT
+through OverlayPlugin.
+
+**What:** ACT showed a separate "Limit Break" row (Satellite Beam, 817,110). We had no Limit Break
+combatant at all; Satellite Beam sat in the Machinist's breakdown, inflating that player by ~9%.
+
+**Why:** `IsLimitBreakAction` tested `ActionCategory.RowId == 8` with a comment asserting 8 is
+Limit Break. Nobody checked. The Brain's `/game/action/4245` shows the category *name* is
+"Limit Break" and the id test never matched. The pseudo-combatant code downstream was fine and
+simply never ran.
+
+**Rule going forward:**
+- **Match game-data categories by their English name (English sheet), not by a remembered row
+  id**, unless the id is verified against the sheet in the same change.
+- A feature with no observable output ("no Limit Break row ever appeared") is a failing test, not
+  a quiet one. When a comparison shows a row the other tool has and we don't, check whether our
+  code for that row has ever fired.

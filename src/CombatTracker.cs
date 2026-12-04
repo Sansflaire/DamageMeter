@@ -1451,16 +1451,20 @@ public sealed class CombatTracker : IDisposable
     }
 
     // ── Limit Break detection ─────────────────────────────────────────────────
-    // Looks up the action's ActionCategory in Lumina. Category 8 = Limit Break.
+    // Matches the action's ActionCategory by its English name, "Limit Break".
+    // The old check compared the category row id to 8 — a guess that was wrong
+    // (8 is not Limit Break), so every LB was credited to whoever pressed it
+    // (BROKEN.md #13). The English sheet keeps this locale-independent.
     private bool IsLimitBreakAction(uint actionId)
     {
         if (_limitBreakCache.TryGetValue(actionId, out var cached)) return cached;
         bool result = false;
         try
         {
-            var sheet = _dataManager.GetExcelSheet<Lumina.Excel.Sheets.Action>();
-            var row   = sheet?.GetRow(actionId);
-            result = row?.ActionCategory.RowId == 8;
+            var row = _dataManager.GetExcelSheet<Lumina.Excel.Sheets.Action>(Dalamud.Game.ClientLanguage.English)
+                ?.GetRowOrDefault(actionId);
+            var category = row?.ActionCategory.ValueNullable?.Name.ExtractText();
+            result = string.Equals(category, "Limit Break", StringComparison.OrdinalIgnoreCase);
         }
         catch { /* unknown action id — leave false */ }
         _limitBreakCache[actionId] = result;

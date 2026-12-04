@@ -1443,3 +1443,22 @@ External sources used:
 ---
 
 *Last updated: 2026-06-09 — 0.2.6 accuracy pass: byte-layout (§1.4), EffectKind enum (§1.5), and §9.1/§9.2/§9.4 re-grounded against FFXIVClientStructs + Ravahn parser + perchbirdd. §9.6/§9.7/§9.8 added for remaining accuracy work (SourceEntry remap, DoT tracking, crit stats).*
+
+---
+
+## 11. Known blind spot — actors your client hasn't loaded
+
+**Found 2026-12-04, The Ageless Necropolis (trial).** After a death mechanic sent the local player
+to a separate side area, 39 hits by other party members (~1.2M of 72M, ≈1.7%) never reached
+`ActionEffectHandler.Receive` — two gaps of 5–6 s. ACT logged them, but with an **empty target
+name**: ACT itself had no combatant record for the targets, i.e. those actors were not spawned on
+this client.
+
+**Why ACT still sees them:** ACT's FFXIV plugin injects Deucalion, which copies every network
+packet as it arrives, *before* the game decides what to do with it. The game drops action results
+for actors it hasn't loaded, so a hook inside the game's own handler (ours) never runs for them.
+
+**What it would take to close:** hook the raw zone-packet receive
+(`NetworkModulePacketReceiverCallback` in ClientStructs) and decode ActionEffect packets ourselves.
+Their opcodes change every patch, so this needs a maintained opcode table (Machina/ACT ship one) —
+an ongoing per-patch cost, not a one-off fix. Not done.
