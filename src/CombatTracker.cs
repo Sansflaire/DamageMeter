@@ -565,9 +565,10 @@ public sealed class CombatTracker : IDisposable
     private void EndSession()
     {
         if (ActiveSession == null) return;
-        // End at the last thing that happened, not when the grace period ran
-        // out — the trailing out-of-combat seconds would otherwise dilute DPS.
-        var end = _lastActivityUtc > ActiveSession.StartTime ? _lastActivityUtc : DateTime.UtcNow;
+        // End at the last hit (ACT's encounter end), else the last activity —
+        // never when the grace period ran out, which would dilute DPS.
+        var end = ActiveSession.LastHitTime
+               ?? (_lastActivityUtc > ActiveSession.StartTime ? _lastActivityUtc : DateTime.UtcNow);
         ActiveSession.EndTime = end;
 
         if (ActiveSession.DurationSeconds >= 3.0 && ActiveSession.Combatants.Count > 0)
@@ -1006,6 +1007,17 @@ public sealed class CombatTracker : IDisposable
         bool crit, bool directHit, bool tick, bool aoe, long tickMs, string sourceLabel)
     {
         bool killingBlow = IsKillingBlow(receiverId, value);
+
+        if (dealer?.Type == CombatantType.PartyMember || receiver?.Type == CombatantType.PartyMember)
+        {
+            var session = ActiveSession;
+            if (session != null)
+            {
+                var now = DateTime.UtcNow;
+                session.FirstHitTime ??= now;
+                session.LastHitTime    = now;
+            }
+        }
 
         if (dealer != null)
         {

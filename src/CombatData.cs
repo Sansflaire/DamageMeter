@@ -172,6 +172,11 @@ public class CombatSession
     /// Summaries only: summed in-combat time of the merged pulls. The wall-clock
     /// span of a summary includes walking between packs, which would dilute DPS.
     public double    ActiveSeconds { get; set; }
+    /// First and last damage involving the party (dealt or taken, DoT ticks
+    /// included). The fight's duration runs between these, as ACT's encounter
+    /// does — heals, HoT ticks and the out-of-combat grace never stretch it.
+    public DateTime? FirstHitTime  { get; set; }
+    public DateTime? LastHitTime   { get; set; }
 
     public Dictionary<uint, CombatantData> Combatants { get; set; } = new();
     public List<DeathRecord>               Deaths     { get; set; } = new();
@@ -180,10 +185,20 @@ public class CombatSession
     public bool IsActive => EndTime == null;
 
     [Newtonsoft.Json.JsonIgnore]
-    public double DurationSeconds =>
-        IsSummary && ActiveSeconds > 0
-            ? ActiveSeconds
-            : (EndTime ?? DateTime.UtcNow).Subtract(StartTime).TotalSeconds;
+    public double DurationSeconds
+    {
+        get
+        {
+            if (IsSummary && ActiveSeconds > 0) return ActiveSeconds;
+            if (FirstHitTime is { } first)
+            {
+                var last = IsActive ? DateTime.UtcNow : (LastHitTime ?? EndTime ?? first);
+                return Math.Max(1.0, (last - first).TotalSeconds);
+            }
+            // Sessions from before 0.3.3 have no hit times.
+            return (EndTime ?? DateTime.UtcNow).Subtract(StartTime).TotalSeconds;
+        }
+    }
 
     public string FormattedDuration
     {

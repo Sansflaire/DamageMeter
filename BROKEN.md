@@ -337,3 +337,24 @@ release as working without a single live comparison against ACT.
   say "builds and captures ticks, numbers unverified" — not "fixed".
 - Expect some residual difference: for combined ticks ACT *simulates* each DoT's value and does
   not force them to sum to the server's number; we do.
+
+---
+
+## 11. Fight end at "last activity" let a heal stretch the duration
+
+**Date:** shipped 2026-12-03 (0.3.0), found 2026-12-04 on the first side-by-side ACT pull.
+
+**What:** Solo Sil'dihn pull. Damage matched ACT to the point — 486,244 both, every ability
+identical. DPS did not: ACT's encounter ran first hit → last hit, 17:55:38.756 → 17:56:09.700
+(30.94 s). Ours ran 33.33 s, so DPS read 14,589 instead of ~15,710 (−7%).
+
+**Why:** 0.3.0 ended the session at `_lastActivityUtc`, which every heal and HoT tick updated.
+A Variant Cure HoT ticked on a full-HP player 2.4 s after the last enemy died and became the
+fight's end. I wrote "end at the last thing that happened" without asking what ACT counts.
+
+**Rule going forward:**
+- **Duration is first damage → last damage involving the party** (`CombatSession.FirstHitTime` /
+  `LastHitTime`), dealt or taken, DoT ticks included. Heals keep a fight *alive* (idle timeout)
+  but never extend its duration.
+- **Compare against the ACT network log, not memory of ACT:** `FFXIVLogs/Network_*.log` lines
+  21/22 (hits) and 24 (ticks) give exact first/last damage timestamps to check against.
