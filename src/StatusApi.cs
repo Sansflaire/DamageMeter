@@ -29,6 +29,9 @@ namespace DamageMeter;
 ///   GET /session/deaths                   → death recaps from the active session
 ///   GET /debug/ticks                      → DoT/HoT tick hook state + recent ActorControl traffic
 ///   GET /debug/calibration                → per-player damage-per-potency used to split combined DoT ticks
+///   GET /debug/act                        → ACT-mode engine state (damage per potency, crit/DH rates, live DoT estimates)
+///   GET /set/datamode?v=act|dm            → choose the DoT/HoT crediting view (both are always recorded)
+///   Any session / history read accepts ?mode=act|dm to override the configured view for that request.
 ///   GET /config                           → all configuration values + per-meter bar colors
 ///   GET /get/all                          → alias for /config (matches FFXIV-TV convention)
 ///
@@ -109,6 +112,9 @@ internal sealed class StatusApi : IDisposable
         // parameter segments — session ids are case-sensitive (BROKEN.md #5).
         var rawPath = ctx.Request.Url?.AbsolutePath.TrimEnd('/') ?? "";
         var path    = rawPath.ToLowerInvariant();
+        _requestMode = ParseQuery(ctx.Request.Url?.Query).TryGetValue("mode", out var m)
+            ? (m.Equals("act", StringComparison.OrdinalIgnoreCase) ? DataMode.Act : DataMode.DamageMeter)
+            : Config.DataMode;
 
         // PNG image endpoint — handled separately (binary response)
         if (path == "/meter/image")
@@ -135,6 +141,7 @@ internal sealed class StatusApi : IDisposable
                 "/config" or "/get/all" or "/get" => BuildConfig(),
                 "/debug/ticks"                 => Tracker.TickDiagnostics.ToJson(Tracker.TickHookError),
                 "/debug/calibration"           => Tracker.CalibrationJson(),
+                "/debug/act"                   => Tracker.ActDebugJson(),
                 _                              => null,
             };
 
@@ -150,7 +157,7 @@ internal sealed class StatusApi : IDisposable
         if (path == "/session/summary")    return BuildActiveSessionSummary();
         if (path == "/session/deaths")
         {
-            var a = Tracker.ActiveSession;
+            var a = ActiveView;
             return a == null ? "{\"active\":false}" : BuildDeaths(a);
         }
 
@@ -158,7 +165,7 @@ internal sealed class StatusApi : IDisposable
         var parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length == 3 && parts[1] == "combatant" && uint.TryParse(parts[2], out uint eid))
         {
-            var s = Tracker.ActiveSession;
+            var s = ActiveView;
             if (s == null) return "{\"active\":false}";
             return BuildCombatantDetail(s, eid);
         }
@@ -182,6 +189,7 @@ internal sealed class StatusApi : IDisposable
         var session = FindSession(parts[1]);
         if (session == null) return "{\"error\":\"session not found\"}";
 
+        session = session.ForMode(_requestMode);
         if (parts.Length == 2) return BuildSessionDetail(session);
         var sub = parts.Length >= 3 ? parts[2].ToLowerInvariant() : "";
         if (parts.Length == 3 && sub == "combatants") return BuildSessionCombatants(session);
@@ -284,6 +292,14 @@ internal sealed class StatusApi : IDisposable
                 if (TryFloatQ(q, "v", out float rh)) { c.RowHeight = Math.Clamp(rh, 16f, 40f); Save(); }
                 return $"{{\"rowHeight\":{F(c.RowHeight)}}}";
 
+            case "/set/datamode":
+                if (q.TryGetValue("v", out var dmStr))
+                {
+                    c.DataMode = dmStr.Equals("act", StringComparison.OrdinalIgnoreCase) ? DataMode.Act : DataMode.DamageMeter;
+                    Save();
+                }
+                return $"{{\"dataMode\":{Q(c.DataMode.ToString())}}}";
+
             case "/set/combatlogkeep":
                 if (q.TryGetValue("v", out var clkStr) && int.TryParse(clkStr, out int clk))
                 { c.CombatLogKeep = Math.Clamp(clk, 1, 50); Save(); }
@@ -311,7 +327,7 @@ internal sealed class StatusApi : IDisposable
     {
         var v     = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "unknown";
         var store = Tracker.Store;
-        var s     = Tracker.ActiveSession;
+        var s     = ActiveView;
         return $$"""
         {
           "version": "{{v}}",
@@ -327,19 +343,19 @@ internal sealed class StatusApi : IDisposable
 
     private string BuildActiveSession()
     {
-        var s = Tracker.ActiveSession;
+        var s = ActiveView;
         return s != null ? BuildSessionDetail(s) : "{\"active\":false}";
     }
 
     private string BuildActiveSessionSummary()
     {
-        var s = Tracker.ActiveSession;
+        var s = ActiveView;
         return s != null ? BuildSessionSummaryJson(s) : "{\"active\":false}";
     }
 
     private string BuildActiveSessionCombatants()
     {
-        var s = Tracker.ActiveSession;
+        var s = ActiveView;
         return s != null ? BuildSessionCombatants(s) : "{\"active\":false,\"combatants\":[]}";
     }
 
@@ -391,6 +407,7 @@ internal sealed class StatusApi : IDisposable
           "opacity": {{F(c.Opacity)}},
           "rowHeight": {{F(c.RowHeight)}},
           "maxTempHistory": {{c.MaxTempHistory}},
+          "dataMode": {{Q(c.DataMode.ToString())}},
           "combatLogKeep": {{c.CombatLogKeep}},
           "windowStyle": {{Q(c.Style.ToString())}},
           "barColors": [{{barColors}}]
@@ -573,6 +590,11 @@ internal sealed class StatusApi : IDisposable
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
+
+    // View chosen for the request in flight (?mode=, else the configured one).
+    // The listener thread handles one request at a time.
+    private DataMode _requestMode;
+    private CombatSession? ActiveView => Tracker.ActiveSession?.ForMode(_requestMode);
 
     private CombatSession? FindSession(string id)
     {

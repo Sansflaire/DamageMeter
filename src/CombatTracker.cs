@@ -20,6 +20,8 @@ using FFXIVClientStructs.FFXIV.Client.Network;
 
 using Newtonsoft.Json;
 
+using DamageMeter.Act;
+
 namespace DamageMeter;
 
 /// <summary>
@@ -158,6 +160,15 @@ public sealed class CombatTracker : IDisposable
     private readonly CombatLog     _combatLog;
     private readonly StatusTicks   _statusTicks;
 
+    // ACT-compatible crediting (Act/ActEngine.cs). Runs alongside our own for
+    // every fight so either view can be shown; null if the definitions failed to load.
+    private readonly ActDefinitions? _actDefs;
+    private readonly ActEngine?      _act;
+    private readonly Dictionary<uint, ActActionCategory> _actCategoryCache = new();
+    private readonly List<(DateTime At, uint Target, long Amount, uint Source, bool Heal, uint Hp, uint MaxHp)> _actTickQueue = new();
+    private long _nextActPollMs;
+    public string? ActError { get; }
+
     // Instance summary tracking: record time when we enter a new zone so we can
     // collect all sessions recorded there and merge them on zone exit.
     private DateTime _instanceEnterTime = DateTime.UtcNow;
@@ -169,7 +180,9 @@ public sealed class CombatTracker : IDisposable
     // ── Ability id namespaces ─────────────────────────────────────────────────
     // Real action ids are < 0x40000. Everything that isn't a plain action gets
     // its own high range so it can never collide with one in a per-ability map.
-    private const uint StatusAbilityBase    = 0x2000_0000; // + status id — DoT/HoT tick rows
+    private const uint StatusAbilityBase    = 0x2000_0000; // + status id — DoT/HoT tick rows (both modes)
+    private const uint DmSplitAbilityBase   = 0x2400_0000; // + status id — our split of a combined tick (DamageMeter mode)
+    private const uint ActStatusAbilityBase = 0x2800_0000; // + status id — ACT's estimate of a combined tick (ACT mode)
     private const uint ItemAbilityBase      = 0x4000_0000; // + item id   — potions, etc.
     private const uint RetaliationAbilityId = 0xFFFF_FFF0; // reflected damage (SourceEntry)
 
@@ -279,7 +292,18 @@ public sealed class CombatTracker : IDisposable
         _config      = config;
         _storePath   = Path.Combine(configDir, "sessions.json");
         _combatLog   = new CombatLog(configDir);
-        _statusTicks = new StatusTicks(dataManager, log);
+        try
+        {
+            _actDefs = ActDefinitions.LoadEmbedded();
+            _act     = new ActEngine(_actDefs, ActCategory, StatusNameEnglish) { ZoneId = clientState.TerritoryType };
+            log.Info($"DamageMeter: ACT definitions loaded ({_actDefs.Actions.Count} actions, {_actDefs.Statuses.Count} statuses).");
+        }
+        catch (Exception ex)
+        {
+            ActError = ex.Message;
+            log.Error($"DamageMeter: ACT-compatible mode unavailable — {ex.Message}");
+        }
+        _statusTicks = new StatusTicks(dataManager, log, _actDefs);
 
         LoadStore();
 
@@ -351,6 +375,9 @@ public sealed class CombatTracker : IDisposable
         var now           = DateTime.UtcNow;
         var localInCombat = _condition[ConditionFlag.InCombat];
 
+        try { UpdateAct(now, localInCombat); }
+        catch (Exception ex) { _log.Error($"DamageMeter: ACT engine error — {ex.Message}"); }
+
         if (localInCombat && ActiveSession == null && !IsLoading())
             StartSession();
 
@@ -404,6 +431,7 @@ public sealed class CombatTracker : IDisposable
         // pull of the instance is included.
         if (ActiveSession != null) EndSession();
         _calibration.Clear();
+        if (_act != null) _act.ZoneId = newTerritoryId;
         try   { TryCreateInstanceSummary(); }
         catch (Exception ex) { _log.Error($"DamageMeter: Instance summary error — {ex.Message}"); }
         _instanceEnterTime = DateTime.UtcNow;
@@ -450,6 +478,7 @@ public sealed class CombatTracker : IDisposable
             IsSummary     = true,
             PullCount     = pulls.Count,
             ActiveSeconds = pulls.Sum(p => p.DurationSeconds),
+            HasActLedger  = pulls.All(p => p.HasActLedger),
         };
 
         foreach (var pull in pulls)
@@ -480,6 +509,22 @@ public sealed class CombatTracker : IDisposable
                 MergeAbilities(dst.DamageByAbility,      src.DamageByAbility);
                 MergeAbilities(dst.HealingByAbility,     src.HealingByAbility);
                 MergeAbilities(dst.DamageTakenByAbility, src.DamageTakenByAbility);
+
+                dst.DmOnlyDamage    += src.DmOnlyDamage;
+                dst.DmOnlyTaken     += src.DmOnlyTaken;
+                dst.DmOnlyHealing   += src.DmOnlyHealing;
+                dst.DmOnlyOverheal  += src.DmOnlyOverheal;
+                dst.ActTickDamage   += src.ActTickDamage;
+                dst.ActTickTaken    += src.ActTickTaken;
+                dst.ActTickHealing  += src.ActTickHealing;
+                dst.ActTickOverheal += src.ActTickOverheal;
+                MergeAbilities(dst.ActDamageByAbility,      src.ActDamageByAbility);
+                MergeAbilities(dst.ActHealingByAbility,     src.ActHealingByAbility);
+                MergeAbilities(dst.ActDamageTakenByAbility, src.ActDamageTakenByAbility);
+                foreach (var ev in src.DmOnlyDamageEvents)  dst.DmOnlyDamageEvents.Add((ev.TickMs + offset, ev.Amount));
+                foreach (var ev in src.DmOnlyHealingEvents) dst.DmOnlyHealingEvents.Add((ev.TickMs + offset, ev.Amount));
+                foreach (var ev in src.ActDamageEvents)     dst.ActDamageEvents.Add((ev.TickMs + offset, ev.Amount));
+                foreach (var ev in src.ActHealingEvents)    dst.ActHealingEvents.Add((ev.TickMs + offset, ev.Amount));
 
                 foreach (var ev in src.DamageEvents)
                     dst.DamageEvents.Add((ev.TickMs + offset, ev.Amount));
@@ -512,7 +557,7 @@ public sealed class CombatTracker : IDisposable
         {
             if (!dst.TryGetValue(id, out var d))
             {
-                d = new AbilityStats { ActionId = id, Name = s.Name, IsTick = s.IsTick };
+                d = new AbilityStats { ActionId = id, Name = s.Name, IsTick = s.IsTick, DmOnly = s.DmOnly };
                 dst[id] = d;
             }
             d.TotalAmount   += s.TotalAmount;
@@ -539,9 +584,10 @@ public sealed class CombatTracker : IDisposable
         _lastActivityUtc = now;
         ActiveSession = new CombatSession
         {
-            Id        = CombatSession.MakeId(zone, now),
-            ZoneName  = zone,
-            StartTime = now,
+            Id           = CombatSession.MakeId(zone, now),
+            ZoneName     = zone,
+            StartTime    = now,
+            HasActLedger = _act != null,
         };
         // Open per-session JSONL combat log. Lets us replay any fight to
         // diagnose missing-damage bugs.
@@ -570,6 +616,7 @@ public sealed class CombatTracker : IDisposable
         var end = ActiveSession.LastHitTime
                ?? (_lastActivityUtc > ActiveSession.StartTime ? _lastActivityUtc : DateTime.UtcNow);
         ActiveSession.EndTime = end;
+        ActiveSession.Version++;
 
         if (ActiveSession.DurationSeconds >= 3.0 && ActiveSession.Combatants.Count > 0)
         {
@@ -661,6 +708,9 @@ public sealed class CombatTracker : IDisposable
                 // BROKEN.md #12). Start on any damage dealt by or to the party.
                 if (ActiveSession == null && !IsLoading() && IsPartyDamage(casterEntityId, effects, targetEntityIds[0].ObjectId))
                     StartSession();
+
+                try { FeedAct(casterEntityId, header, effects, targetEntityIds); }
+                catch (Exception ex) { _log.Error($"DamageMeter: ACT feed error — {ex.Message}"); }
 
                 if (ActiveSession != null)
                     ProcessEffects(casterEntityId, header, effects, targetEntityIds);
@@ -866,6 +916,14 @@ public sealed class CombatTracker : IDisposable
 
     private void OnStatusTick(uint targetId, uint statusId, long amount, uint sourceId, bool heal)
     {
+        // ACT defers ticks to its next log line so a status added in the same
+        // packet bundle is known first; we defer to the next frame, after the poll.
+        if (_act != null && statusId == 0)
+        {
+            var t = _objectTable.SearchByEntityId(targetId) as ICharacter;
+            _actTickQueue.Add((DateTime.UtcNow, targetId, amount, sourceId, heal, t?.CurrentHp ?? 0, t?.MaxHp ?? 0));
+        }
+
         if (amount <= 0) return;   // no loading gate — see BROKEN.md #14
         var session = ActiveSession;
         if (session == null) return;
@@ -895,12 +953,12 @@ public sealed class CombatTracker : IDisposable
         var shares = CombinedTickCandidates(targetId, heal);
         if (shares.Count == 0)
         {
-            CreditTick(session, sourceId, targetId, 0, amount, heal, tickMs);
+            CreditTick(session, sourceId, targetId, 0, amount, heal, tickMs, dmOnly: true);
             return;
         }
         if (shares.Count == 1)
         {
-            CreditTick(session, shares[0].Source, targetId, shares[0].Status, amount, heal, tickMs);
+            CreditTick(session, shares[0].Source, targetId, shares[0].Status, amount, heal, tickMs, dmOnly: true);
             return;
         }
 
@@ -914,7 +972,7 @@ public sealed class CombatTracker : IDisposable
                 : (long)Math.Round(amount * shares[i].Weight / total);
             given += part;
             if (part > 0)
-                CreditTick(session, shares[i].Source, targetId, shares[i].Status, part, heal, tickMs);
+                CreditTick(session, shares[i].Source, targetId, shares[i].Status, part, heal, tickMs, dmOnly: true);
         }
     }
 
@@ -956,7 +1014,7 @@ public sealed class CombatTracker : IDisposable
     /// thread; a torn read of these counters is harmless for a debug view.</summary>
     public string CalibrationJson()
     {
-        var sb = new StringBuilder("{\"potencySourceCommit\":\"" + PotencyData.SourceCommit + "\",\"casters\":[");
+        var sb = new StringBuilder("{\"potencySource\":\"FFXIV_ACT_Plugin 3.0.3.7 definitions\",\"casters\":[");
         bool first = true;
         foreach (var (id, c) in _calibration.ToArray())
         {
@@ -980,7 +1038,11 @@ public sealed class CombatTracker : IDisposable
     /// potency, from player characters, on targets that survive the hit.</summary>
     private void Calibrate(uint casterId, uint actionId, uint targetId, long value, bool crit, bool directHit)
     {
-        if (!PotencyData.ActionPotency.TryGetValue(actionId, out var potency) || potency <= 0) return;
+        // Single, non-combo, untargeted potency only — anything else is ambiguous.
+        var def = _actDefs?.Action(actionId);
+        if (def == null || def.Damage.Length != 1 || def.Damage[0].Combo.HasValue || def.Damage[0].TargetIndex.HasValue) return;
+        var potency = def.Damage[0].Potency;
+        if (potency <= 0) return;
         if (_objectTable.SearchByEntityId(casterId) is not IPlayerCharacter) return;
         if (IsKillingBlow(targetId, value)) return;   // capped at remaining HP
 
@@ -997,10 +1059,157 @@ public sealed class CombatTracker : IDisposable
         c.Samples++;
     }
 
-    private void CreditTick(CombatSession session, uint sourceId, uint targetId, uint statusId,
-                            long amount, bool heal, long tickMs)
+    // ── ACT-compatible engine plumbing ────────────────────────────────────────
+    /// <summary>Per frame: feed every character's status list to the ACT engine
+    /// (its stand-in for ACT's status-add/remove packets), then run the combined
+    /// ticks deferred from the hook, then ACT's housekeeping. Polls every frame in
+    /// combat and 4× a second otherwise.</summary>
+    private void UpdateAct(DateTime now, bool localInCombat)
     {
-        var abilityId = StatusAbilityBase + statusId;
+        if (_act == null) return;
+        var nowMs = Environment.TickCount64;
+        if (ActiveSession == null && !localInCombat && nowMs < _nextActPollMs && _actTickQueue.Count == 0) return;
+        _nextActPollMs = nowMs + 250;
+
+        foreach (var obj in _objectTable)
+        {
+            if (obj is not IBattleChara bc || bc.EntityId == 0 || bc.EntityId == NoOwnerSentinel) continue;
+            _act.Observe(bc.EntityId, bc.Level, bc.ClassJob.RowId, now);
+            _act.SyncStatuses(bc.EntityId, StatusTuples(bc), now);
+        }
+
+        if (_actTickQueue.Count > 0)
+        {
+            var session = ActiveSession;
+            foreach (var q in _actTickQueue)
+            {
+                var credits = _act.SimulateCombinedTick(q.At, q.Heal, q.Target, q.Amount, q.Hp, q.MaxHp);
+                if (session == null) continue;
+                var tickMs = (long)(q.At - session.StartTime).TotalMilliseconds;
+                foreach (var c in credits) CreditActTick(session, c, tickMs);
+            }
+            _actTickQueue.Clear();
+        }
+
+        _act.Clean(now);
+    }
+
+    private static IEnumerable<(uint, uint, float, ushort)> StatusTuples(IBattleChara bc)
+    {
+        foreach (var st in bc.StatusList)
+            if (st != null && st.StatusId != 0)
+                yield return (st.StatusId, st.SourceId, st.RemainingTime, st.Param);
+    }
+
+    /// <summary>One ACT line-21/22 per target, built from the same packet we parse.</summary>
+    private unsafe void FeedAct(uint casterEntityId, ActionEffectHandler.Header* header,
+                                ActionEffectHandler.TargetEffects* effects, GameObjectId* targetEntityIds)
+    {
+        if (_act == null) return;
+        var now      = DateTime.UtcNow;
+        var actionId = header->ActionType == HeaderActionTypeItem
+            ? 0x2000000u + header->ActionId   // ACT's item id space; no definitions match it
+            : header->ActionId;
+        var caster   = _objectTable.SearchByEntityId(casterEntityId) as ICharacter;
+        var effBase  = (byte*)effects;
+
+        for (int t = 0; t < header->NumTargets && t < 32; t++)
+        {
+            var targetId = (uint)targetEntityIds[t].ObjectId;
+            if (targetId == 0) continue;
+            var list = new List<ActEngine.Entry>(EffectsPerTarget);
+            for (int e = 0; e < EffectsPerTarget; e++)
+            {
+                var p = effBase + (t * EffectsPerTarget + e) * EffectSize;
+                if (p[0] == 0) continue;
+                list.Add(new ActEngine.Entry
+                {
+                    Kind = p[0], Param0 = p[1], Param1 = p[2], Param2 = p[3],
+                    Flags1 = p[4], Flags2 = p[5], Value = *(ushort*)(p + 6), Index = (byte)e,
+                });
+            }
+            if (list.Count == 0) continue;
+            var target = _objectTable.SearchByEntityId(targetId) as ICharacter;
+            _act.OnActionEffect(now, casterEntityId, actionId, targetId, t, list.ToArray(),
+                target?.CurrentHp ?? 0, target?.MaxHp ?? 0, caster?.CurrentHp ?? 0, caster?.MaxHp ?? 0);
+        }
+    }
+
+    private void CreditActTick(CombatSession session, ActEngine.TickCredit c, long tickMs)
+    {
+        var abilityId = ActStatusAbilityBase + c.StatusId;
+        var dealer    = c.SourceId is 0 or NoOwnerSentinel ? null : ResolveCombatant(session, c.SourceId);
+        var receiver  = GetOrCreateCombatantById(session, c.TargetId);
+        if (c.Heal)
+        {
+            if (dealer == null || (receiver?.Type == CombatantType.Enemy && dealer.Type != CombatantType.Enemy)) return;
+            var actual = c.Amount - c.Overheal;
+            dealer.ActTickHealing  += actual;
+            dealer.ActTickOverheal += c.Overheal;
+            dealer.ActHealingEvents.Add((tickMs, actual));
+            RecordAbility(dealer.ActHealingByAbility, abilityId, c.Name, actual, c.Overheal, crit: c.Crit, tick: true);
+        }
+        else
+        {
+            if (dealer != null)
+            {
+                dealer.ActTickDamage += c.Amount;
+                dealer.ActDamageEvents.Add((tickMs, c.Amount));
+                RecordAbility(dealer.ActDamageByAbility, abilityId, c.Name, c.Amount, crit: c.Crit, directHit: c.DirectHit, tick: true);
+            }
+            if (receiver != null && !(dealer?.Type == CombatantType.PartyMember && receiver.Type == CombatantType.PartyMember))
+            {
+                receiver.ActTickTaken += c.Amount;
+                RecordAbility(receiver.ActDamageTakenByAbility, abilityId, c.Name, c.Amount, tick: true);
+            }
+        }
+        session.Version++;
+    }
+
+    private ActActionCategory ActCategory(uint actionId)
+    {
+        if (_actCategoryCache.TryGetValue(actionId, out var cached)) return cached;
+        var result = ActActionCategory.Unknown;
+        try
+        {
+            var row = _dataManager.GetExcelSheet<Lumina.Excel.Sheets.Action>()?.GetRowOrDefault(actionId);
+            if (row != null && Enum.IsDefined(typeof(ActActionCategory), (int)row.Value.ActionCategory.RowId))
+                result = (ActActionCategory)row.Value.ActionCategory.RowId;
+        }
+        catch { /* unknown id */ }
+        _actCategoryCache[actionId] = result;
+        return result;
+    }
+
+    private string StatusNameEnglish(uint statusId) => _statusTicks.Name(statusId);
+
+    public string ActDebugJson()
+    {
+        if (_act == null) return "{\"available\":false,\"error\":\"" + CombatLog.Esc(ActError ?? "") + "\"}";
+        var sb = new StringBuilder("{\"available\":true,\"zoneId\":").Append(_act.ZoneId).Append(",\"combatants\":[");
+        bool first = true;
+        foreach (var c in _act.Snapshot().Where(x => x.CritSwings > 0 || x.SimCount > 0))
+        {
+            if (!first) sb.Append(',');
+            first = false;
+            var name = _objectTable.SearchByEntityId(c.Id)?.Name.TextValue ?? "";
+            sb.Append("{\"entityId\":").Append(c.Id)
+              .Append(",\"name\":\"").Append(CombatLog.Esc(name)).Append('"')
+              .Append(",\"damagePerPotency\":").Append(c.DamagePotency?.ToString("F2", System.Globalization.CultureInfo.InvariantCulture) ?? "null")
+              .Append(",\"critRate\":").Append(c.CritRate.ToString("F3", System.Globalization.CultureInfo.InvariantCulture))
+              .Append(",\"critSwings\":").Append(c.CritSwings)
+              .Append(",\"dhRate\":").Append(c.DhRate.ToString("F3", System.Globalization.CultureInfo.InvariantCulture))
+              .Append(",\"simulatedDots\":").Append(c.SimCount).Append('}');
+        }
+        return sb.Append("]}").ToString();
+    }
+
+    private void CreditTick(CombatSession session, uint sourceId, uint targetId, uint statusId,
+                            long amount, bool heal, long tickMs, bool dmOnly = false)
+    {
+        // Status-tagged ticks are real per-source values: identical in both modes.
+        // Our split of a combined tick is DamageMeter-mode only (BROKEN.md #10).
+        var abilityId = (dmOnly ? DmSplitAbilityBase : StatusAbilityBase) + statusId;
         var label = statusId == 0
             ? (heal ? "Combined HoT" : "Combined DoT")
             : $"{_statusTicks.Name(statusId)} ({(heal ? "HoT" : "DoT")})";
@@ -1012,13 +1221,13 @@ public sealed class CombatTracker : IDisposable
         if (heal)
         {
             if (dealer != null)
-                RecordHeal(dealer, targetId, receiver, abilityId, label, amount, crit: false, tick: true, tickMs, dealer.Name);
+                RecordHeal(dealer, targetId, receiver, abilityId, label, amount, crit: false, tick: true, tickMs, dealer.Name, dmOnly);
         }
         else
         {
             RecordDamage(dealer, targetId, receiver, abilityId, label, amount,
                 crit: false, directHit: false, tick: true, aoe: false, tickMs,
-                validSource ? SourceLabel(sourceId) : "Environment");
+                validSource ? SourceLabel(sourceId) : "Environment", dmOnly);
         }
     }
 
@@ -1026,9 +1235,10 @@ public sealed class CombatTracker : IDisposable
     private void RecordDamage(
         CombatantData? dealer, uint receiverId, CombatantData? receiver,
         uint abilityId, string abilityName, long value,
-        bool crit, bool directHit, bool tick, bool aoe, long tickMs, string sourceLabel)
+        bool crit, bool directHit, bool tick, bool aoe, long tickMs, string sourceLabel, bool dmOnly = false)
     {
         bool killingBlow = IsKillingBlow(receiverId, value);
+        if (ActiveSession != null) ActiveSession.Version++;
 
         if (dealer?.Type == CombatantType.PartyMember || receiver?.Type == CombatantType.PartyMember)
         {
@@ -1046,7 +1256,12 @@ public sealed class CombatTracker : IDisposable
             dealer.TotalDamageDealt += value;
             dealer.DamageEvents.Add((tickMs, value));
             RecordAbility(dealer.DamageByAbility, abilityId, abilityName, value,
-                skipMin: killingBlow, crit: crit, directHit: directHit, tick: tick);
+                skipMin: killingBlow, crit: crit, directHit: directHit, tick: tick, dmOnly: dmOnly);
+            if (dmOnly)
+            {
+                dealer.DmOnlyDamage += value;
+                dealer.DmOnlyDamageEvents.Add((tickMs, value));
+            }
         }
 
         // Party members can't damage each other in any content we care about;
@@ -1056,7 +1271,8 @@ public sealed class CombatTracker : IDisposable
         {
             receiver.TotalDamageTaken += value;
             if (aoe) receiver.TotalAvoidableDamageTaken += value;
-            RecordAbility(receiver.DamageTakenByAbility, abilityId, abilityName, value, tick: tick);
+            RecordAbility(receiver.DamageTakenByAbility, abilityId, abilityName, value, tick: tick, dmOnly: dmOnly);
+            if (dmOnly) receiver.DmOnlyTaken += value;
             if (receiver.Type == CombatantType.PartyMember)
                 Remember(receiverId, sourceLabel, abilityName, value, heal: false, crit);
         }
@@ -1066,7 +1282,7 @@ public sealed class CombatTracker : IDisposable
 
     private void RecordHeal(
         CombatantData healer, uint targetId, CombatantData? target,
-        uint abilityId, string abilityName, long value, bool crit, bool tick, long tickMs, string sourceLabel)
+        uint abilityId, string abilityName, long value, bool crit, bool tick, long tickMs, string sourceLabel, bool dmOnly = false)
     {
         // Heals landing on an enemy from a non-enemy are mechanics noise
         // (Feint/True North style entries), not healing done.
@@ -1078,7 +1294,14 @@ public sealed class CombatTracker : IDisposable
         healer.TotalOverhealingDone += overheal;
         healer.HealingEvents.Add((tickMs, actualHeal));
         RecordAbility(healer.HealingByAbility, abilityId, abilityName, actualHeal, overheal,
-            crit: crit, tick: tick);
+            crit: crit, tick: tick, dmOnly: dmOnly);
+        if (dmOnly)
+        {
+            healer.DmOnlyHealing  += actualHeal;
+            healer.DmOnlyOverheal += overheal;
+            healer.DmOnlyHealingEvents.Add((tickMs, actualHeal));
+        }
+        if (ActiveSession != null) ActiveSession.Version++;
 
         if (target?.Type == CombatantType.PartyMember)
             Remember(targetId, sourceLabel, abilityName, value, heal: true, crit);
@@ -1089,11 +1312,11 @@ public sealed class CombatTracker : IDisposable
     private static void RecordAbility(
         Dictionary<uint, AbilityStats> dict,
         uint actionId, string name, long amount, long overheal = 0, bool skipMin = false,
-        bool crit = false, bool directHit = false, bool tick = false)
+        bool crit = false, bool directHit = false, bool tick = false, bool dmOnly = false)
     {
         if (!dict.TryGetValue(actionId, out var stats))
         {
-            stats = new AbilityStats { ActionId = actionId, Name = name, IsTick = tick };
+            stats = new AbilityStats { ActionId = actionId, Name = name, IsTick = tick, DmOnly = dmOnly };
             dict[actionId] = stats;
         }
         stats.Record(amount, overheal, skipMin, crit, directHit);

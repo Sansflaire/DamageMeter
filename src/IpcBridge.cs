@@ -52,7 +52,7 @@ public sealed class IpcBridge : IDisposable
     {
         try
         {
-            var session = _plugin.Tracker.ActiveSession;
+            var session = _plugin.Tracker.ActiveSession?.ForMode(_plugin.Config.DataMode);
             if (session == null) return """{"isActive":false}""";
 
             var dur     = session.DurationSeconds;
@@ -108,7 +108,7 @@ public sealed class IpcBridge : IDisposable
     {
         try
         {
-            var session = _plugin.Tracker.ActiveSession;
+            var session = _plugin.Tracker.ActiveSession?.ForMode(_plugin.Config.DataMode);
             if (session == null) return "[]";
 
             var dur = session.DurationSeconds;

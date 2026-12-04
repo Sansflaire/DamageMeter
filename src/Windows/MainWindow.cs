@@ -756,9 +756,10 @@ public sealed class MainWindow : IDisposable
 
     // ── Helpers ───────────────────────────────────────────────────────────────
     private CombatSession? GetDisplaySession()
-        => _plugin._historyWindow.PinnedSession
-        ?? Tracker.ActiveSession
-        ?? Tracker.Store.TempSessions.LastOrDefault();
+        => (_plugin._historyWindow.PinnedSession
+            ?? Tracker.ActiveSession
+            ?? Tracker.Store.TempSessions.LastOrDefault())
+           ?.ForMode(Config.DataMode);
 
     internal static string FormatNumber(long n) => n switch
     {

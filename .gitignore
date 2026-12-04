@@ -10,6 +10,7 @@ src/obj/
 *.json
 !DamageMeter.json
 !pluginmaster.json
+!src/Act/Definitions/*.json
 
 # Loose build artifacts at repo root (dev plugin copies)
 DamageMeter.dll
@@ -22,7 +23,7 @@ pack/
 CLAUDE.md
 
 # Local decompile references for accuracy research — not for the public repo
-ACT/
+/ACT/
 FFXIV_ACT_Plugin/
 FFXIVClientStructs_decompiled/
 ACT_REFERENCE.md
@@ -34,3 +35,8 @@ ACT_REFERENCE.md
 *.suo
 .DS_Store
 Thumbs.db
+
+# Build output of tools/ActReplay
+tools/ActReplay/bin/
+tools/ActReplay/obj/
+__pycache__/

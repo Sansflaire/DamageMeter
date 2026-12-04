@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Replays an ACT network log through src/Act (the plugin's ACT-mode engine) so its
+       DoT/HoT estimates can be checked against ACT's own numbers without the game.
+       Run:  dotnet run -c Release (then args) <Network_*.log copy> <categories.json> <from> <to>
+       categories.json: tools/act_categories.py builds it from the log via the Brain API. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- ActDefinitions finds its JSON by the plugin's resource names. -->
+    <AssemblyName>DamageMeter</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <Compile Include="..\..\src\Act\*.cs" Link="Act\%(Filename)%(Extension)" />
+    <EmbeddedResource Include="..\..\src\Act\Definitions\*.json" LogicalName="DamageMeter.Act.Definitions.%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

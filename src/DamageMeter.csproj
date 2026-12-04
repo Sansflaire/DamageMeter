@@ -1,6 +1,6 @@
 <Project Sdk="Dalamud.NET.Sdk/15.0.0">
   <PropertyGroup>
-    <Version>0.3.6</Version>
+    <Version>0.4.0</Version>
     <AssemblyName>DamageMeter</AssemblyName>
     <RootNamespace>DamageMeter</RootNamespace>
     <ImplicitUsings>disable</ImplicitUsings>
@@ -21,6 +21,11 @@
   <ItemGroup>
     <PackageReference Include="SkiaSharp"                    Version="3.118.0-preview.1.2" />
     <PackageReference Include="SkiaSharp.NativeAssets.Win32" Version="3.118.0-preview.1.2" />
+  </ItemGroup>
+
+  <!-- ACT's ability/status definitions (FFXIV_ACT_Plugin 3.0.3.7) for ACT-compatible mode. -->
+  <ItemGroup>
+    <EmbeddedResource Include="Act\Definitions\*.json" LogicalName="DamageMeter.Act.Definitions.%(Filename)%(Extension)" />
   </ItemGroup>
 
   <!-- Also place the win-x64 native libSkiaSharp.dll at the output ROOT so the

@@ -12,8 +12,9 @@ namespace DamageMeter;
 /// the DoTs/HoTs on the target — the total credited always equals the amount the
 /// server sent.
 ///
-/// Potencies come from <see cref="PotencyData"/>, generated from the definitions
-/// FFXIV_ACT_Plugin uses for its own DoT simulation, so shares line up with ACT.
+/// Potencies come from the FFXIV_ACT_Plugin definitions bundled for ACT mode
+/// (Act/Definitions, <see cref="Act.ActDefinitions"/>), so both modes use the same
+/// numbers ACT does.
 /// Statuses missing there fall back to the English description ("damage over
 /// time" / "HP over time" / "regenerating HP") with <see cref="DefaultPotency"/>.
 /// </summary>
@@ -25,13 +26,15 @@ internal sealed class StatusTicks
 
     private readonly IDataManager _data;
     private readonly IPluginLog   _log;
+    private readonly Act.ActDefinitions? _defs;
     private readonly Dictionary<uint, (TickKind Kind, float Potency)> _classified = new();
     private readonly Dictionary<uint, string> _names = new();
 
-    public StatusTicks(IDataManager data, IPluginLog log)
+    public StatusTicks(IDataManager data, IPluginLog log, Act.ActDefinitions? defs)
     {
         _data = data;
         _log  = log;
+        _defs = defs;
     }
 
     /// <summary>Per-tick weight of <paramref name="statusId"/> when it matches
@@ -64,9 +67,10 @@ internal sealed class StatusTicks
     {
         if (_classified.TryGetValue(statusId, out var hit)) return hit;
         (TickKind, float) result = (TickKind.None, 0f);
-        if (PotencyData.Ticks.TryGetValue(statusId, out var known))
+        if (_defs?.Status(statusId)?.TimeProc is { } tp && tp.Potency > 0)
         {
-            result = (known.Kind, known.Potency);
+            var kind = tp.Type is Act.ActTimeProc.TickType.HoT or Act.ActTimeProc.TickType.GroundHeal ? TickKind.Hot : TickKind.Dot;
+            result = (kind, tp.Potency);
         }
         else
         {

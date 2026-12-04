@@ -33,6 +33,13 @@ Tracks damage, healing, and other combat metrics live during any fight — solo,
 - **Fights don't split when you die**: a pull ends only once the whole party is out of combat, and its timer stops at the last hit.
 - **Instance summaries** use summed combat time, so walking between packs doesn't drag DPS down.
 
+### Two ways to count DoTs: DamageMeter or ACT
+Settings → Accuracy. When several DoTs sit on one target, the server sends their damage as one number.
+- **DamageMeter** (default) splits the real number between them, so the totals are exactly what the server dealt.
+- **ACT-compatible** uses ACT's own per-DoT estimate (a port of the ACT FFXIV plugin's maths and data), so your numbers match ACT, the raiding standard.
+
+Both are recorded for every fight, so switching also changes how past fights read.
+
 ### Breakdown Popup
 Right-click a row: per-ability hits, total, per-second, average, min / max, **crit % and direct-hit %**, overheal, damage taken, and a **Deaths** tab showing the last 12 seconds before each death (every hit and heal, with HP % after each).
 

@@ -32,6 +32,16 @@ public static class MeterTypeExtensions
     };
 }
 
+/// <summary>How DoT/HoT ticks the server sends as one combined number are credited.
+/// Both are recorded during every fight; this only chooses which one is shown.</summary>
+public enum DataMode
+{
+    /// The server's real combined tick, split between the target's DoTs/HoTs.
+    DamageMeter,
+    /// FFXIV_ACT_Plugin's per-DoT estimate (port in Act/ActEngine.cs) — matches ACT.
+    Act,
+}
+
 public enum CombatantType
 {
     PartyMember,    // In the player's current party (IPartyList)
@@ -58,6 +68,9 @@ public class AbilityStats
     /// True for DoT/HoT tick rows. Ticks carry no crit/DH flags on the wire,
     /// so crit and DH rates are not meaningful for them.
     public bool   IsTick      { get; set; }
+    /// Row only exists in DamageMeter mode (a combined tick split by our own
+    /// weighting). Hidden in ACT mode, which has its own estimate rows.
+    public bool   DmOnly      { get; set; }
 
     [Newtonsoft.Json.JsonIgnore]
     public double Average => Hits > 0 ? (double)TotalAmount / Hits : 0;
@@ -121,6 +134,68 @@ public class CombatantData
     public List<(long TickMs, long Amount)> DamageEvents  { get; set; } = new();
     public List<(long TickMs, long Amount)> HealingEvents { get; set; } = new();
 
+    // ── Mode-specific tick credit ─────────────────────────────────────────────
+    // Totals, rows and events above are the DamageMeter view. The DmOnly* values
+    // are the part of them that came from splitting combined ticks our way; the
+    // Act* values are ACT's estimate for those same ticks. See ForAct().
+    public long DmOnlyDamage   { get; set; }
+    public long DmOnlyTaken    { get; set; }
+    public long DmOnlyHealing  { get; set; }
+    public long DmOnlyOverheal { get; set; }
+    public List<(long TickMs, long Amount)> DmOnlyDamageEvents  { get; set; } = new();
+    public List<(long TickMs, long Amount)> DmOnlyHealingEvents { get; set; } = new();
+
+    public long ActTickDamage   { get; set; }
+    public long ActTickTaken    { get; set; }
+    public long ActTickHealing  { get; set; }
+    public long ActTickOverheal { get; set; }
+    public Dictionary<uint, AbilityStats> ActDamageByAbility      { get; set; } = new();
+    public Dictionary<uint, AbilityStats> ActHealingByAbility     { get; set; } = new();
+    public Dictionary<uint, AbilityStats> ActDamageTakenByAbility { get; set; } = new();
+    public List<(long TickMs, long Amount)> ActDamageEvents  { get; set; } = new();
+    public List<(long TickMs, long Amount)> ActHealingEvents { get; set; } = new();
+
+    /// <summary>This combatant as ACT would show it: our-split tick credit
+    /// swapped for ACT's estimate. Everything else is identical.</summary>
+    public CombatantData ForAct() => new()
+    {
+        EntityId   = EntityId, Name = Name, World = World, ClassJobId = ClassJobId, Type = Type, Deaths = Deaths,
+        TotalDamageDealt          = TotalDamageDealt     - DmOnlyDamage   + ActTickDamage,
+        TotalHealingDone          = TotalHealingDone     - DmOnlyHealing  + ActTickHealing,
+        TotalOverhealingDone      = TotalOverhealingDone - DmOnlyOverheal + ActTickOverheal,
+        TotalDamageTaken          = TotalDamageTaken     - DmOnlyTaken    + ActTickTaken,
+        TotalAvoidableDamageTaken = TotalAvoidableDamageTaken,
+        DamageByAbility      = MergeRows(DamageByAbility,      ActDamageByAbility),
+        HealingByAbility     = MergeRows(HealingByAbility,     ActHealingByAbility),
+        DamageTakenByAbility = MergeRows(DamageTakenByAbility, ActDamageTakenByAbility),
+        DamageEvents  = SwapEvents(DamageEvents,  DmOnlyDamageEvents,  ActDamageEvents),
+        HealingEvents = SwapEvents(HealingEvents, DmOnlyHealingEvents, ActHealingEvents),
+    };
+
+    private static Dictionary<uint, AbilityStats> MergeRows(Dictionary<uint, AbilityStats> rows, Dictionary<uint, AbilityStats> act)
+    {
+        var d = new Dictionary<uint, AbilityStats>(rows.Count + act.Count);
+        foreach (var (k, v) in rows) if (!v.DmOnly) d[k] = v;
+        foreach (var (k, v) in act) d[k] = v;
+        return d;
+    }
+
+    private static List<(long TickMs, long Amount)> SwapEvents(
+        List<(long TickMs, long Amount)> all, List<(long TickMs, long Amount)> remove, List<(long TickMs, long Amount)> add)
+    {
+        var drop = new Dictionary<(long, long), int>();
+        foreach (var e in remove) drop[e] = drop.GetValueOrDefault(e) + 1;
+        var list = new List<(long TickMs, long Amount)>(all.Count + add.Count);
+        foreach (var e in all)
+        {
+            if (drop.TryGetValue(e, out var n) && n > 0) { drop[e] = n - 1; continue; }
+            list.Add(e);
+        }
+        list.AddRange(add);
+        list.Sort((a, b) => a.TickMs.CompareTo(b.TickMs));
+        return list;
+    }
+
     // ── Computed ──────────────────────────────────────────────────────────────
     public string DisplayName(bool showServer, bool initialsOnly)
     {
@@ -169,6 +244,9 @@ public class CombatSession
     public bool      IsSummary { get; set; }
     public int       PullCount { get; set; } // > 0 means this is an aggregated instance summary
     public bool      IsWipe    { get; set; }
+    /// Recorded with both crediting methods (0.4.0+). Older sessions only have
+    /// the DamageMeter view and show it in both modes.
+    public bool      HasActLedger { get; set; }
     /// Summaries only: summed in-combat time of the merged pulls. The wall-clock
     /// span of a summary includes walking between packs, which would dilute DPS.
     public double    ActiveSeconds { get; set; }
@@ -183,6 +261,30 @@ public class CombatSession
 
     [Newtonsoft.Json.JsonIgnore]
     public bool IsActive => EndTime == null;
+
+    /// Bumped on every recorded event; invalidates the cached ACT projection.
+    [Newtonsoft.Json.JsonIgnore]
+    public int Version { get; set; }
+
+    [Newtonsoft.Json.JsonIgnore] private CombatSession? _actView;
+    [Newtonsoft.Json.JsonIgnore] private int _actViewVersion = -1;
+
+    /// <summary>This fight in the given crediting mode. DamageMeter mode (and any
+    /// session recorded before 0.4.0) is the session itself.</summary>
+    public CombatSession ForMode(DataMode mode)
+    {
+        if (mode == DataMode.DamageMeter || !HasActLedger) return this;
+        if (_actView != null && _actViewVersion == Version) return _actView;
+        _actView = new CombatSession
+        {
+            Id = Id, ZoneName = ZoneName, StartTime = StartTime, EndTime = EndTime, IsSaved = IsSaved,
+            IsSummary = IsSummary, PullCount = PullCount, IsWipe = IsWipe, ActiveSeconds = ActiveSeconds,
+            FirstHitTime = FirstHitTime, LastHitTime = LastHitTime, HasActLedger = true, Deaths = Deaths,
+            Combatants = Combatants.ToDictionary(kv => kv.Key, kv => kv.Value.ForAct()),
+        };
+        _actViewVersion = Version;
+        return _actView;
+    }
 
     [Newtonsoft.Json.JsonIgnore]
     public double DurationSeconds

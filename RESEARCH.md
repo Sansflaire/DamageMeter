@@ -1465,3 +1465,69 @@ and *back out* (right after each Doom was removed).
 (`NetworkModulePacketReceiverCallback` in ClientStructs) and decode ActionEffect packets ourselves.
 Their opcodes change every patch, so this needs a maintained opcode table (Machina/ACT ship one) —
 an ongoing per-patch cost, not a one-off fix. Not done.
+
+---
+
+## 12. ACT-compatible mode — a port of FFXIV_ACT_Plugin's DoT/HoT estimate
+
+**Since 0.4.0.** Settings → Accuracy chooses how *combined* DoT/HoT ticks (status id 0, §1.7) are
+credited. Both are recorded for every fight; the setting only picks the view
+(`CombatSession.ForMode`, `CombatantData.ForAct`).
+
+- **DamageMeter:** the server's real combined amount, split between the target's DoTs (§1.7).
+  Totals equal what the server dealt.
+- **ACT-compatible:** a port of FFXIV_ACT_Plugin **3.0.3.7**'s parse layer (`src/Act/`), decompiled
+  from the plugin Sansflaire runs. ACT throws the combined amount away and credits each DoT its own
+  *estimate*, so per-player DoT totals match ACT but need not add up to the server's number
+  (2,869k estimated vs 3,122k real in the test below).
+
+### How ACT estimates a DoT tick (as ported)
+
+1. **Per player, from every direct hit** (`EffectEntryStrategy` chain, run in ACT's `Order` then
+   metadata order — order verified from the IL): action potency from ACT's definitions (combo /
+   target-index aware) × buffs and debuffs active at that moment (`PotencyStatusApplication`),
+   crit and direct-hit stripped out (crit ÷ (1.35 + running crit rate), DH ÷ 1.25). The result,
+   damage per potency, goes into a 1000-entry history; the **median** is the player's strength.
+   Crit and DH rates are running averages over hits without crit/DH buffs (DH is tracked ×1.25,
+   an ACT quirk kept as-is).
+2. **When a DoT lands** (status add): estimate = DoT potency × buffs at application × median
+   strength, then snapped to the **low byte of the real snapshotted tick**, which the server
+   includes in the status-apply effect entry (`Param0`; `Param1` is the crit-rate low byte).
+3. **On each combined tick:** every live estimate on the target whose last tick was > 2.7 s ago
+   (and with ticks left) is credited `estimate × (1 + (critMult−1)·critRate) × (1 + 0.25·dhRate)`,
+   rounded up or down at random by the fraction (ACT's default "expected value" mode). Ticks with
+   no live estimate are credited to nobody — ACT drops them.
+
+ACT's definitions JSON (`src/Act/Definitions`, copied unmodified from the 3.0.3.7 resource
+assembly) is also the potency source for the DamageMeter split and calibration — one table.
+**When ACT's plugin updates, refresh both the JSON and the port** (decompile `ffxiv_act_plugin.parse.dll`
+and `.resource.dll` out of the Costura bundle and diff against this description).
+
+### Live inputs vs ACT's
+
+ACT reads packets; the plugin uses the same data from the game's handlers: ActionEffect hook (hits,
+with the raw effect bytes), ActorControl 0x604/0x605 (ticks), and a **per-frame poll of every
+character's status list** standing in for ACT's status add/remove packets (a refresh is detected as
+remaining time jumping up by > 1 s). Combined ticks are processed on the next frame, after the poll,
+as ACT defers them to its next log line.
+
+### Verification — `tools/ActReplay`
+
+Replays an ACT network log through `src/Act` exactly as compiled into the plugin. On the
+2026-12-04 Ageless Necropolis trial (ACT's encounter window), compared with ACT's displayed DoT
+credit (ACT total from OverlayPlugin minus ACT's direct hits from the same log):
+
+| Player | ACT | Port | Diff |
+|---|---|---|---|
+| Samurai | 622,582 | 622,480 | −0.02% |
+| Gunbreaker | 576,617 | 576,570 | −0.01% |
+| Astrologian | 594,036 | 594,036 | 0.00% |
+| Sage | 372,757 | 372,755 | 0.00% |
+| Bard | 697,082 | 703,398 | **+0.9% — unexplained, open** |
+
+Status-tagged DoTs (Salted Earth, Wildfire) are real values in both and match to the point.
+
+### Not ported (no effect on DoT/HoT credit)
+
+Damage shields, Kardion/Pneuma special cases, Echo (old-content buff read from chat), and ACT's
+re-attribution of some direct hits to "Unknown" / named-proc sources.

@@ -429,3 +429,22 @@ in the **transitions**: 18:22:50–54 (being pulled in, before Doom #2 at 18:22:
 - **Before naming a cause for missing data, line the gaps up against the player's own timeline**
   (status gains/losses and position from ACT's network log lines 26/30/21). "Consistent with" is
   not "confirmed".
+
+---
+
+## 15. A case-insensitive `.gitignore` line almost left the new ACT engine out of the release
+
+**Date:** 2026-12-04, while committing ACT-compatible mode (0.4.0). Caught before the push.
+
+**What:** `git status` listed the new `tools/` files but not `src/Act/`. `git check-ignore -v` showed
+the cause: line 26, `ACT/`, written to ignore the local ACT-executable reference folder at the
+repo root. Git on Windows matches ignore patterns case-insensitively and an unanchored pattern
+matches at any depth, so it also matched `src/Act/`. CI builds from the git checkout: the release
+would have failed to compile (or, worse, with a different layout, shipped without the folder).
+
+**Why:** An unanchored pattern written for one folder, in a repo whose file system ignores case.
+
+**Rule going forward:**
+- **Anchor ignore entries meant for one root folder with a leading `/`** (`/ACT/`).
+- **After adding a new source folder, run `git status --untracked-files=all <folder>` before
+  committing.** A folder that doesn't appear is ignored — `git check-ignore -v <file>` names the rule.

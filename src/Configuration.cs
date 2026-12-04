@@ -77,6 +77,10 @@ public sealed class Configuration : IPluginConfiguration
     /// Logs the user keeps are moved to combat_logs/saved/ and never pruned.
     public int CombatLogKeep { get; set; } = 10;
 
+    // ── Accuracy ──────────────────────────────────────────────────────────────
+    /// How combined DoT/HoT ticks are credited (both are always recorded).
+    public DataMode DataMode { get; set; } = DataMode.DamageMeter;
+
     // ── Internal ──────────────────────────────────────────────────────────────
     public void MigrateIfNeeded()
     {

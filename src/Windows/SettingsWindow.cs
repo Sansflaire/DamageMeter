@@ -42,6 +42,7 @@ public sealed class SettingsWindow : IDisposable
             if (ImGui.BeginTabItem("Bar Colors")) { DrawColorsTab();     ImGui.EndTabItem(); }
             if (ImGui.BeginTabItem("Window"))     { DrawWindowTab();     ImGui.EndTabItem(); }
             if (ImGui.BeginTabItem("History"))    { DrawHistoryTab();    ImGui.EndTabItem(); }
+            if (ImGui.BeginTabItem("Accuracy"))   { DrawAccuracyTab();   ImGui.EndTabItem(); }
             ImGui.EndTabBar();
         }
 
@@ -221,6 +222,36 @@ public sealed class SettingsWindow : IDisposable
     }
 
     // ── History tab ───────────────────────────────────────────────────────────
+    private void DrawAccuracyTab()
+    {
+        ImGui.TextWrapped(
+            "When several DoTs (or HoTs) sit on one target, the server usually sends their damage as one " +
+            "combined number. This chooses how that number is shared out. Direct hits are identical in both.");
+        ImGui.Spacing();
+
+        var mode = (int)Config.DataMode;
+        if (ImGui.RadioButton("DamageMeter - the game's real numbers", ref mode, (int)DataMode.DamageMeter))
+        { Config.DataMode = DataMode.DamageMeter; Save(); }
+        ImGui.Indent();
+        ImGui.TextDisabled("Every combined tick is split between the DoTs on the target. The totals are exactly what the server dealt.");
+        ImGui.Unindent();
+        ImGui.Spacing();
+
+        if (ImGui.RadioButton("ACT-compatible - match ACT", ref mode, (int)DataMode.Act))
+        { Config.DataMode = DataMode.Act; Save(); }
+        ImGui.Indent();
+        ImGui.TextDisabled("Uses ACT's own DoT/HoT estimate (FFXIV_ACT_Plugin 3.0.3.7), so numbers line up with ACT,");
+        ImGui.TextDisabled("the raiding standard. ACT's estimates don't have to add up to what the server actually dealt.");
+        ImGui.Unindent();
+        ImGui.Spacing();
+
+        if (_plugin.Tracker.ActError is { } err)
+            ImGui.TextColored(new Vector4(1f, 0.4f, 0.4f, 1f), $"ACT-compatible mode is unavailable: {err}");
+        ImGui.TextColored(new Vector4(0.7f, 0.7f, 0.7f, 1f),
+            "Both are recorded for every fight, so switching re-reads past fights too " +
+            "(fights from before version 0.4.0 only have the DamageMeter numbers).");
+    }
+
     private void DrawHistoryTab()
     {
         ImGui.TextWrapped(
