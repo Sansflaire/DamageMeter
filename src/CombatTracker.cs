@@ -651,10 +651,11 @@ public sealed class CombatTracker : IDisposable
                 && header->NumTargets > 0 && !IsLoading())
             {
                 // Retroactive session start. The InCombat ConditionFlag flips a
-                // few hundred ms AFTER the first damage exchange — long enough
-                // to lose an opening instant cast (BROKEN.md #3). If local is the
-                // caster AND any effect entry is damage, start the session here.
-                if (ActiveSession == null && HasLocalCasterDamage(casterEntityId, effects))
+                // few hundred ms AFTER the first damage exchange (BROKEN.md #3), and
+                // the party's first hit is often not ours (a tank's auto-attack
+                // opened the 2026-12-04 raid pull 0.3 s before our first GCD —
+                // BROKEN.md #12). Start on any damage dealt by or to the party.
+                if (ActiveSession == null && IsPartyDamage(casterEntityId, effects, targetEntityIds[0].ObjectId))
                     StartSession();
 
                 if (ActiveSession != null)
@@ -673,18 +674,35 @@ public sealed class CombatTracker : IDisposable
         }
     }
 
-    /// <summary>True if the caster is the local player and at least one effect
-    /// entry on the first target is a damage kind.</summary>
-    private unsafe bool HasLocalCasterDamage(uint casterEntityId, ActionEffectHandler.TargetEffects* effects)
+    /// <summary>True if the first target's effects include damage and either the
+    /// caster or that target is in the local party (or is the local player).</summary>
+    private unsafe bool IsPartyDamage(uint casterEntityId, ActionEffectHandler.TargetEffects* effects, ulong firstTarget)
     {
-        var localId = _objectTable.LocalPlayer?.EntityId ?? 0;
-        if (localId == 0 || casterEntityId != localId) return false;
         var effectsBase = (byte*)effects;
-        for (int e = 0; e < EffectsPerTarget; e++)
+        bool damage = false;
+        for (int e = 0; e < EffectsPerTarget && !damage; e++)
         {
             var kind = (EffectKind)effectsBase[e * EffectSize];
-            if (kind == EffectKind.Damage || kind == EffectKind.BlockedDamage || kind == EffectKind.ParriedDamage)
-                return true;
+            damage = kind == EffectKind.Damage || kind == EffectKind.BlockedDamage || kind == EffectKind.ParriedDamage;
+        }
+        if (!damage) return false;
+        return IsInParty(casterEntityId) || IsInParty((uint)firstTarget);
+    }
+
+    private bool IsInParty(uint entityId)
+    {
+        if (entityId == 0 || entityId == NoOwnerSentinel) return false;
+        if (entityId == (_objectTable.LocalPlayer?.EntityId ?? 0)) return true;
+        foreach (var m in _partyList)
+            if (m != null && m.EntityId == entityId) return true;
+        // Pets/companions of party members, and Duty Support NPCs.
+        var obj = _objectTable.SearchByEntityId(entityId);
+        if (obj is IBattleNpc npc)
+        {
+            if ((int)npc.BattleNpcKind == NpcKindNpcPartyMember) return true;
+            var owner = obj.OwnerId;
+            if (owner != 0 && owner != NoOwnerSentinel && owner != entityId)
+                return IsInParty(owner);
         }
         return false;
     }

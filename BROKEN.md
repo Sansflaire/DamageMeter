@@ -358,3 +358,23 @@ fight's end. I wrote "end at the last thing that happened" without asking what A
   but never extend its duration.
 - **Compare against the ACT network log, not memory of ACT:** `FFXIVLogs/Network_*.log` lines
   21/22 (hits) and 24 (ticks) give exact first/last damage timestamps to check against.
+
+---
+
+## 12. Fights only started on the LOCAL player's hit — a party member's opener was dropped
+
+**Date:** behaviour since BROKEN #3's fix; found 2026-12-04 on the first 8-player ACT comparison
+(The Hollow Purgatory, normal raid).
+
+**What:** ACT's encounter began 18:02:08.744 with the DRK's auto-attack (2,386). Ours began at
+Natal's Stormbite, 18:02:09.056. The DRK came out exactly 2,386 short and the fight 0.45 s short.
+Every other player's direct damage matched ACT to within a few points.
+
+**Why:** #3's fix started a session from the hook only when the *local* player dealt damage. In
+a party the opener is usually the tank's, so anything before your own first hit was lost.
+
+**Rule going forward:**
+- A session starts on any damage **dealt by or taken by** a party member (including pets and Duty
+  Support NPCs) — `IsPartyDamage` / `IsInParty`. That is what ACT treats as the encounter start.
+- When checking a start/end fix, compare against ACT's first and last line-21/22/24 timestamps
+  *and* each player's direct total; a missing opener shows up as one player short by one hit.
