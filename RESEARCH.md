@@ -1448,17 +1448,20 @@ External sources used:
 
 ## 11. Known blind spot — actors your client hasn't loaded
 
-**Found 2026-12-04, The Ageless Necropolis (trial).** After a death mechanic sent the local player
-to a separate side area, 39 hits by other party members (~1.2M of 72M, ≈1.7%) never reached
-`ActionEffectHandler.Receive` — two gaps of 5–6 s. ACT logged them, but with an **empty target
-name**: ACT itself had no combatant record for the targets, i.e. those actors were not spawned on
-this client.
+**Found 2026-12-04, The Ageless Necropolis (trial).** 39 party hits (~1.2M of 72M) were in ACT
+but not in ours. Lined up against the local player's Doom debuffs (BROKEN.md #14), **none** were
+lost while he sat in the side area; all fell in the 3–6 s transitions *into* it (before Doom #2)
+and *back out* (right after each Doom was removed).
 
-**Why ACT still sees them:** ACT's FFXIV plugin injects Deucalion, which copies every network
-packet as it arrives, *before* the game decides what to do with it. The game drops action results
-for actors it hasn't loaded, so a hook inside the game's own handler (ours) never runs for them.
+- **16 of them were ours to fix:** ACT still knew the target ("Necron"), so the game had it loaded;
+  our hooks were discarding events while `BetweenAreas` was set. Removed in 0.3.6 — the loading
+  flag now only gates starting a session.
+- **23 are a genuine blind spot:** ACT logged them with an empty target name, i.e. the actors were
+  not loaded on this client at that moment. ACT's FFXIV plugin injects Deucalion, which copies
+  every network packet as it arrives, before the game decides what to do with it; the game drops
+  action results for actors it hasn't loaded, so a hook inside the game's own handler never runs.
 
-**What it would take to close:** hook the raw zone-packet receive
+**What it would take to close the rest:** hook the raw zone-packet receive
 (`NetworkModulePacketReceiverCallback` in ClientStructs) and decode ActionEffect packets ourselves.
 Their opcodes change every patch, so this needs a maintained opcode table (Machina/ACT ship one) —
 an ongoing per-patch cost, not a one-off fix. Not done.

@@ -400,3 +400,32 @@ simply never ran.
 - A feature with no observable output ("no Limit Break row ever appeared") is a failing test, not
   a quiet one. When a comparison shows a row the other tool has and we don't, check whether our
   code for that row has ever fired.
+
+---
+
+## 14. Blamed the side area without checking the timeline — and a loading guard of mine was dropping hits
+
+**Date:** 2026-12-04, The Ageless Necropolis comparison.
+
+**What:** 39 party hits (≈1.2M) were in ACT but not in ours. I told Sansflaire it was because his
+character was "in a side area away from the party" and documented that as the cause. He asked
+whether I'd confirmed the losses came *after* the mechanic moved him. I hadn't. Lining the missing
+hits up against his Doom debuffs showed **zero** losses while he was in the side area. All 39 fell
+in the **transitions**: 18:22:50–54 (being pulled in, before Doom #2 at 18:22:56) and
+18:23:13–19 plus 18:22:02–03 (right after each Doom was removed and he was sent back).
+
+**Why:** Two causes, one of them mine:
+- `OnReceiveActionEffect` and `OnStatusTick` returned early while `BetweenAreas`/`BetweenAreas51`
+  was set — a guard I copied from EorzeaCore in 0.3.0. These moves set that flag mid-fight. For
+  16 of the 39 hits ACT still had the target's name ("Necron"), so the game had them loaded and
+  our hook was dropping them on purpose.
+- The other 23 had a blank target even in ACT: the actors really were unloaded for a few seconds,
+  which no in-game hook can see (RESEARCH.md §11).
+- And I stated a cause from "it fits" instead of checking timestamps.
+
+**Rule going forward:**
+- **The loading flag only gates *starting* a session. Never drop a combat event because of it** —
+  if the client received the result, the hit happened.
+- **Before naming a cause for missing data, line the gaps up against the player's own timeline**
+  (status gains/losses and position from ACT's network log lines 26/30/21). "Consistent with" is
+  not "confirmed".

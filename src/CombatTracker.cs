@@ -648,14 +648,18 @@ public sealed class CombatTracker : IDisposable
         try
         {
             if (header != null && effects != null && targetEntityIds != null
-                && header->NumTargets > 0 && !IsLoading())
+                && header->NumTargets > 0)
             {
+                // Never drop a result because the game says "loading": mechanics
+                // that move you mid-fight (Necron's Doom side area) set that flag
+                // while the party keeps fighting — BROKEN.md #14. It only gates
+                // starting a session.
                 // Retroactive session start. The InCombat ConditionFlag flips a
                 // few hundred ms AFTER the first damage exchange (BROKEN.md #3), and
                 // the party's first hit is often not ours (a tank's auto-attack
                 // opened the 2026-12-04 raid pull 0.3 s before our first GCD —
                 // BROKEN.md #12). Start on any damage dealt by or to the party.
-                if (ActiveSession == null && IsPartyDamage(casterEntityId, effects, targetEntityIds[0].ObjectId))
+                if (ActiveSession == null && !IsLoading() && IsPartyDamage(casterEntityId, effects, targetEntityIds[0].ObjectId))
                     StartSession();
 
                 if (ActiveSession != null)
@@ -862,7 +866,7 @@ public sealed class CombatTracker : IDisposable
 
     private void OnStatusTick(uint targetId, uint statusId, long amount, uint sourceId, bool heal)
     {
-        if (amount <= 0 || IsLoading()) return;
+        if (amount <= 0) return;   // no loading gate — see BROKEN.md #14
         var session = ActiveSession;
         if (session == null) return;
         var tickMs = SessionMs(session);
