@@ -81,6 +81,7 @@ public sealed class ActEngine
         public double AppliedPotencyMultiplier;
         public double CritBuffAmount;
         public double DirectHitBuffs;
+        public string AppliedStatusEffects = "";   // diagnostics only, as ACT keeps it
     }
 
     private sealed class HitEntry : Appliable
@@ -185,6 +186,15 @@ public sealed class ActEngine
     private DateTime _lastClean = DateTime.MinValue;
 
     public uint ZoneId { get; set; }
+
+    /// <summary>Everything that went into one DoT/HoT estimate — raised each time
+    /// one is created, for comparing live runs with a replay of ACT's log.</summary>
+    public readonly record struct SimulationTrace(
+        DateTime At, uint SourceId, uint TargetId, uint StatusId, uint ActionId,
+        double Potency, double BuffMultiplier, double DamagePerPotency, byte? LowByte,
+        uint Estimate, double CritRate, double DhRate, string Buffs);
+
+    public event Action<SimulationTrace>? SimulationCreated;
 
     public ActEngine(ActDefinitions defs, Func<uint, ActActionCategory> actionCategory, Func<uint, string> statusName)
     {
@@ -453,11 +463,13 @@ public sealed class ActEngine
                     if (entry is not SimulatedDamageState)
                     {
                         entry.CalculatedPotency += p.Amount;
+                        entry.AppliedStatusEffects += $"{effect.Definition.Name}(+{p.Amount}) ";
                         if (effect.StatusId == StatusId.Tingling) effect.AppliedTimestamp = ts;
                     }
                     break;
                 case ActPotency.EffectType.PotencyMultiplier when isSource:
                     entry.CalculatedPotency *= 1.0 + p.Amount / 100.0;
+                    entry.AppliedStatusEffects += $"{effect.Definition.Name}(P {p.Amount}%) ";
                     break;
                 case ActPotency.EffectType.DamageDoneMultiplier when isSource:
                 {
@@ -467,6 +479,7 @@ public sealed class ActEngine
                             ? p.Amount * (p.IsStacked ? effect.Param1 : 1)
                             : (sbyte)PickByte(effect, p.AmountByte.Value) * (p.IsStacked ? effect.Param1 : 1);
                     entry.CalculatedPotencyMultiplier += amount / 100.0;
+                    entry.AppliedStatusEffects += $"{effect.Definition.Name}({amount}%) ";
                     if (effect.StatusId is StatusId.Kaiten or StatusId.Boost or StatusId.Kassatsu or StatusId.LogosBoost or StatusId.Harmonized)
                         effect.AppliedTimestamp = ts;
                     break;
@@ -477,6 +490,7 @@ public sealed class ActEngine
                         ? p.Amount * (p.IsStacked ? effect.Param1 : 1)
                         : (p.IsStacked ? effect.Param1 : 1) * PickByte(effect, p.AmountByte.Value);
                     entry.CalculatedPotencyMultiplier += amount / 100.0;
+                    entry.AppliedStatusEffects += $"{effect.Definition.Name}({amount}%) ";
                     break;
                 }
             }
@@ -717,6 +731,9 @@ public sealed class ActEngine
         CalculateAmount(sim, source);
         CalculateCritDh(sim, status.Timestamp, source, target);
         target.SimulatedDamage.Add(sim);
+        SimulationCreated?.Invoke(new SimulationTrace(status.Timestamp, sim.SourceId, sim.TargetId, sim.StatusId, actionId,
+            sim.CalculatedPotency, sim.CalculatedPotencyMultiplier, sim.AppliedPotencyMultiplier, sim.AmountLowByte,
+            sim.SimulatedAmount, sim.CalculatedCritRate, sim.CalculatedDirectHitRate, sim.AppliedStatusEffects.Trim()));
     }
 
     private static void CalculateAmount(SimulatedDamageState s, CombatantState source)

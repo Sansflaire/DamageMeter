@@ -20,6 +20,12 @@ ActActionCategory Cat(uint id) => cats.TryGetValue(id, out var n) ? n switch
 
 var defs   = ActDefinitions.LoadEmbedded();
 var engine = new ActEngine(defs, Cat, id => defs.Status(id)?.Name ?? $"status {id:X}");
+// Optional 5th argument: write every DoT/HoT estimate the engine creates (same
+// fields as the plugin's "actsim" combat-log events) for side-by-side comparison.
+var trace = args.Length > 4 ? new StreamWriter(args[4]) : null;
+engine.SimulationCreated += t => trace?.WriteLine(
+    $"{t.At:HH:mm:ss.fff}\t{t.SourceId:X}\t{t.TargetId:X}\t{t.StatusId}\t{t.ActionId}\t{t.Potency:F1}\t{t.BuffMultiplier:F4}" +
+    $"\t{t.DamagePerPotency:F4}\t{t.LowByte}\t{t.Estimate}\t{t.CritRate:F4}\t{t.DhRate:F4}\t{t.Buffs}");
 var names  = new Dictionary<uint, string>();
 var info   = new Dictionary<uint, (byte Level, uint Job)>();
 void Seen(uint id, DateTime ts) { if (info.TryGetValue(id, out var i)) engine.Observe(id, i.Level, i.Job, ts); }
@@ -28,6 +34,7 @@ var sim    = new Dictionary<uint, long>();
 var simHot = new Dictionary<uint, long>();
 var tagged = new Dictionary<uint, long>();
 var single = new Dictionary<uint, (long Real, long Sim, int N)>();
+var perStatus = new Dictionary<(uint Src, uint Status), (long Sum, int N)>();
 var pending = new List<(DateTime At, bool Hot, uint Target, long Amount, uint Hp, uint MaxHp)>();
 DateTime last = DateTime.MinValue;
 long combinedTotal = 0, simTotal = 0, droppedTicks = 0;
@@ -48,6 +55,8 @@ void Flush()
         }
         foreach (var c in credits)
         {
+            var ks = (Own(c.SourceId), c.StatusId);
+            perStatus[ks] = (perStatus.GetValueOrDefault(ks).Sum + c.Amount, perStatus.GetValueOrDefault(ks).N + 1);
             var d = p.Hot ? simHot : sim;
             d[Own(c.SourceId)] = d.GetValueOrDefault(Own(c.SourceId)) + (p.Hot ? c.Amount - c.Overheal : c.Amount);
             if (!p.Hot) simTotal += c.Amount;
@@ -136,3 +145,7 @@ foreach (var id in sim.Keys.Union(tagged.Keys).Union(simHot.Keys).Where(i => (i 
 Console.WriteLine("single-DoT ticks (real vs estimate):");
 foreach (var (id, v) in single.OrderByDescending(x => x.Value.N))
     Console.WriteLine($"  {names.GetValueOrDefault(id, id.ToString("X")),-22} n={v.N,4} real {v.Real,10:N0} est {v.Sim,10:N0} ratio {(double)v.Sim / v.Real:F3}");
+Console.WriteLine("per DoT/HoT estimate (source, status): total / ticks");
+foreach (var ((src, st), v) in perStatus.Where(x => (x.Key.Src & 0xF0000000) == 0x10000000).OrderBy(x => x.Key.Src))
+    Console.WriteLine($"  {names.GetValueOrDefault(src, src.ToString("X")),-22} {defs.Status(st)?.Name ?? st.ToString(),-22} {v.Sum,10:N0} / {v.N}");
+trace?.Dispose();

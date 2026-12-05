@@ -167,6 +167,10 @@ public sealed class CombatTracker : IDisposable
     private readonly Dictionary<uint, ActActionCategory> _actCategoryCache = new();
     private readonly List<(DateTime At, uint Target, long Amount, uint Source, bool Heal, uint Hp, uint MaxHp)> _actTickQueue = new();
     private long _nextActPollMs;
+    private long _nextActDebugMs;
+    // /debug/act is served from the HTTP thread; the engine's collections belong to
+    // the game thread, so the JSON is built here once a second and only read there.
+    private volatile string _actDebugJson = "{\"available\":false}";
     public string? ActError { get; }
 
     // Instance summary tracking: record time when we enter a new zone so we can
@@ -296,6 +300,7 @@ public sealed class CombatTracker : IDisposable
         {
             _actDefs = ActDefinitions.LoadEmbedded();
             _act     = new ActEngine(_actDefs, ActCategory, StatusNameEnglish) { ZoneId = clientState.TerritoryType };
+            _act.SimulationCreated += WriteActTrace;
             log.Info($"DamageMeter: ACT definitions loaded ({_actDefs.Actions.Count} actions, {_actDefs.Statuses.Count} statuses).");
         }
         catch (Exception ex)
@@ -1092,6 +1097,34 @@ public sealed class CombatTracker : IDisposable
         }
 
         _act.Clean(now);
+
+        if (nowMs >= _nextActDebugMs)
+        {
+            _nextActDebugMs = nowMs + 1000;
+            _actDebugJson = BuildActDebugJson();
+        }
+    }
+
+    private void WriteActTrace(ActEngine.SimulationTrace t)
+    {
+        if (ActiveSession == null) return;
+        try
+        {
+            var ci = System.Globalization.CultureInfo.InvariantCulture;
+            _combatLog.Write(
+                "\"e\":\"actsim\"," +
+                "\"src\":" + t.SourceId + ",\"target\":" + t.TargetId + ",\"status\":" + t.StatusId +
+                ",\"aid\":" + t.ActionId +
+                ",\"potency\":" + t.Potency.ToString("F1", ci) +
+                ",\"buffMult\":" + t.BuffMultiplier.ToString("F4", ci) +
+                ",\"dpp\":" + t.DamagePerPotency.ToString("F4", ci) +
+                ",\"lowByte\":" + (t.LowByte?.ToString() ?? "null") +
+                ",\"estimate\":" + t.Estimate +
+                ",\"crit\":" + t.CritRate.ToString("F4", ci) +
+                ",\"dh\":" + t.DhRate.ToString("F4", ci) +
+                ",\"buffs\":\"" + CombatLog.Esc(t.Buffs) + "\"");
+        }
+        catch { }
     }
 
     private static IEnumerable<(uint, uint, float, ushort)> StatusTuples(IBattleChara bc)
@@ -1183,7 +1216,11 @@ public sealed class CombatTracker : IDisposable
 
     private string StatusNameEnglish(uint statusId) => _statusTicks.Name(statusId);
 
-    public string ActDebugJson()
+    public string ActDebugJson() => _act == null
+        ? "{\"available\":false,\"error\":\"" + CombatLog.Esc(ActError ?? "") + "\"}"
+        : _actDebugJson;
+
+    private string BuildActDebugJson()
     {
         if (_act == null) return "{\"available\":false,\"error\":\"" + CombatLog.Esc(ActError ?? "") + "\"}";
         var sb = new StringBuilder("{\"available\":true,\"zoneId\":").Append(_act.ZoneId).Append(",\"combatants\":[");
