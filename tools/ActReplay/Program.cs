@@ -85,6 +85,12 @@ foreach (var line in File.ReadLines(log))
             engine.Observe(Hex(f[2]), (byte)Hex(f[5]), Hex(f[4]), ts);
             if (f[6] != "0000" && f[6] != "0") owner[Hex(f[2])] = Hex(f[6]);
             break;
+        case "01":   // territory change: ACT wipes everything when the zone id differs
+            engine.ZoneChanged(Hex(f[2]));
+            break;
+        case "04":   // remove combatant (despawn): ACT resets its state
+            engine.Despawned(Hex(f[2]));
+            break;
         case "21" or "22":
         {
             if (f.Length < 46) break;

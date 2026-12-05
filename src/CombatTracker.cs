@@ -301,6 +301,7 @@ public sealed class CombatTracker : IDisposable
             _actDefs = ActDefinitions.LoadEmbedded();
             _act     = new ActEngine(_actDefs, ActCategory, StatusNameEnglish) { ZoneId = clientState.TerritoryType };
             _act.SimulationCreated += WriteActTrace;
+            LoadActTracking(configDir);
             log.Info($"DamageMeter: ACT definitions loaded ({_actDefs.Actions.Count} actions, {_actDefs.Statuses.Count} statuses).");
         }
         catch (Exception ex)
@@ -436,7 +437,7 @@ public sealed class CombatTracker : IDisposable
         // pull of the instance is included.
         if (ActiveSession != null) EndSession();
         _calibration.Clear();
-        if (_act != null) _act.ZoneId = newTerritoryId;
+        _act?.ZoneChanged(newTerritoryId);
         try   { TryCreateInstanceSummary(); }
         catch (Exception ex) { _log.Error($"DamageMeter: Instance summary error — {ex.Message}"); }
         _instanceEnterTime = DateTime.UtcNow;
@@ -1108,6 +1109,37 @@ public sealed class CombatTracker : IDisposable
             _nextActDebugMs = nowMs + 1000;
             _actDebugJson = BuildActDebugJson();
         }
+    }
+
+    // ACT-mode per-player tracking survives plugin reloads (ActEngine.ExportTracking),
+    // but only into the same zone: ACT starts every zone from scratch. Older than
+    // 12 h is treated as a new ACT session and ignored.
+    private string? _actTrackingPath;
+
+    private void LoadActTracking(string configDir)
+    {
+        _actTrackingPath = Path.Combine(configDir, "act_tracking.json");
+        try
+        {
+            if (_act == null || !File.Exists(_actTrackingPath)) return;
+            if (DateTime.UtcNow - File.GetLastWriteTimeUtc(_actTrackingPath) > TimeSpan.FromHours(12)) return;
+            var saved = JsonConvert.DeserializeObject<List<ActEngine.SavedTracking>>(File.ReadAllText(_actTrackingPath));
+            if (saved != null) _act.ImportTracking(saved);
+            _log.Info($"DamageMeter: restored ACT-mode tracking for {saved?.Count ?? 0} player(s).");
+        }
+        catch (Exception ex) { _log.Warning($"DamageMeter: could not restore ACT-mode tracking — {ex.Message}"); }
+    }
+
+    private void SaveActTracking()
+    {
+        try
+        {
+            if (_act == null || _actTrackingPath == null) return;
+            var tmp = _actTrackingPath + ".tmp";
+            File.WriteAllText(tmp, JsonConvert.SerializeObject(_act.ExportTracking()));
+            File.Move(tmp, _actTrackingPath, overwrite: true);
+        }
+        catch (Exception ex) { _log.Warning($"DamageMeter: could not save ACT-mode tracking — {ex.Message}"); }
     }
 
     private void WriteActTrace(ActEngine.SimulationTrace t)
@@ -1852,6 +1884,7 @@ public sealed class CombatTracker : IDisposable
         _chatGui.LogMessage           -= OnLogMessage;
         _dutyState.DutyWiped          -= OnDutyWiped;
         if (ActiveSession != null) EndSession();
+        SaveActTracking();
         _hook?.Dispose();
         _useActionHook?.Dispose();
         _actorControlHook?.Dispose();

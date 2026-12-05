@@ -518,3 +518,29 @@ happened to land within 0.003%, without checking how many times each DoT was cre
   a bare timer jump within 3 s of a refresh is ignored.
 - **Verify the mechanism, not just the total.** A total can match by coincidence; compare the
   per-estimate trace (`actsim` events vs `tools/ActReplay` trace) — count and values.
+
+---
+
+## 19. Ported ACT's maths but not its state lifecycle — every player's "history" differed from ACT's
+
+**Date:** shipped 2026-12-04 (0.4.0), found 2026-12-05 from a solo dummy pull.
+
+**What:** After #18 the dummy's DoT estimates matched ACT value for value, yet ACT mode was still
++0.32% — the crit/DH rates scaling them differed (one application at 0.484 vs ACT's 0.229). The
+replay's long-standing Bard +0.9% on the first trial had the same root.
+
+**Why:** The estimates scale by per-player running averages (crit, DH, median damage per potency),
+so *when ACT starts and resets those histories* is part of the algorithm. I never ported that:
+- ACT wipes **all** combatants on every zone change (`ParseStrategyZoneId` → `EnvironmentState.Reset(erase: true)`).
+- ACT resets a combatant's crit/DH (and its statuses/estimates) on despawn (line 04) and on a
+  job/level change; the potency histories survive those.
+- The plugin instead forgot a character 60 s after losing sight of them, never on a zone change,
+  and lost everything on every plugin reload. My first attempt at fixing it ("keep players
+  forever") was the opposite of ACT and broke the replay — I checked the replay before shipping
+  and caught it.
+
+**Rule going forward:**
+- **Porting an algorithm includes porting its state lifecycle** — when state is created, reset and
+  destroyed, by which events. Grep the original for every `Reset`/`Clear` and map each trigger.
+- **Run `tools/ActReplay` against every saved ACT log before shipping any ACT-mode change.**
+  It caught the wrong fix in seconds.

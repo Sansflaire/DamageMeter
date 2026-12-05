@@ -117,6 +117,13 @@ public sealed class ActEngine
         public double? DamagePotency => Median(DamagePotencyHistory);
         public double? HealPotency   => Median(HealPotencyHistory);
 
+        /// ACT's TrackingState.Clear: crit/DH rates only — the potency histories survive.
+        public void Clear()
+        {
+            CriticalDamageRate = 0.0; CriticalDamageRateSwings = 0;
+            DirectHitRate      = 0.0; DirectHitRateSwings      = 0;
+        }
+
         private static double? Median(double?[] history)
         {
             var list = history.Where(x => x is > 0).Select(x => x!.Value).OrderBy(x => x).ToList();
@@ -132,6 +139,7 @@ public sealed class ActEngine
         public byte     Level;
         public uint     JobId;
         public DateTime LastSeen;
+        public bool     Known, Present;
         public readonly List<ActionEffect>         ActionEffects   = new();
         public readonly List<StatusEffect>         StatusEffects   = new();
         public readonly List<SimulatedDamageState> SimulatedDamage = new();
@@ -210,12 +218,45 @@ public sealed class ActEngine
 
     public void Reset() => _combatants.Clear();
 
+    /// <summary>ACT's ParseStrategyZoneId: entering a different zone wipes every
+    /// combatant (EnvironmentState.Reset(erase: true)) — all tracking history
+    /// starts again from the zone-in.</summary>
+    public void ZoneChanged(uint zoneId)
+    {
+        if (zoneId == ZoneId) return;
+        _combatants.Clear();
+        ZoneId = zoneId;
+    }
+
     // ── Combatant registry ────────────────────────────────────────────────────
     /// <summary>Called for every character the poll sees, every frame.</summary>
     public void Observe(uint id, byte level, uint jobId, DateTime now)
     {
         var c = Get(id);
-        c.Level = level; c.JobId = jobId; c.LastSeen = now;
+        // ParseStrategyAddCombatant: a known combatant whose job or level changed is reset.
+        if (c.Known && (c.Level != level || c.JobId != jobId)) ResetCombatant(c);
+        c.Level = level; c.JobId = jobId; c.LastSeen = now; c.Known = true;
+        _seenThisPoll?.Add(id);
+    }
+
+    /// <summary>ACT line 04 (RemoveCombatant). The live plugin detects despawns in
+    /// <see cref="EndPoll"/>; a log replay calls this directly.</summary>
+    public void Despawned(uint id)
+    {
+        if (Find(id) is { } c) ResetCombatant(c);
+    }
+
+    /// <summary>ACT's CombatantState.Reset, which ACT runs when a combatant despawns
+    /// (RemoveCombatant) or changes job/level. The state itself is never deleted.</summary>
+    private static void ResetCombatant(CombatantState c)
+    {
+        c.ActionEffects.Clear();
+        c.StatusEffects.Clear();
+        c.SimulatedDamage.Clear();
+        c.Tracking.Clear();
+        c.Seen.Clear();
+        c.PendingApply.Clear();
+        c.LastRefresh.Clear();
     }
 
     private CombatantState Get(uint id)
@@ -573,13 +614,31 @@ public sealed class ActEngine
     private List<(CombatantState Target, StatusEffect Status)>? _pollDeferred;
 
     /// <summary>Start of one frame's status poll; DoT estimates wait for <see cref="EndPoll"/>.</summary>
-    public void BeginPoll() => _pollDeferred = new();
+    public void BeginPoll()
+    {
+        _pollDeferred = new();
+        _seenThisPoll = new();
+    }
+
+    private HashSet<uint>? _seenThisPoll;
 
     /// <summary>End of the poll: create the estimates for everything (re)applied this frame.</summary>
     public void EndPoll()
     {
         var pending = _pollDeferred;
         _pollDeferred = null;
+
+        // Anyone present last poll and gone now has despawned: ACT resets them.
+        var seen = _seenThisPoll;
+        _seenThisPoll = null;
+        if (seen != null)
+            foreach (var c in _combatants.Values)
+            {
+                bool present = seen.Contains(c.Id);
+                if (c.Present && !present) ResetCombatant(c);
+                c.Present = present;
+            }
+
         if (pending == null) return;
         foreach (var (target, st) in pending)
             if (target.StatusEffects.Contains(st))
@@ -856,7 +915,11 @@ public sealed class ActEngine
         if ((now - _lastClean).TotalMilliseconds < CleanIntervalMs) return;
         _lastClean = now;
 
-        foreach (var id in _combatants.Where(kv => (now - kv.Value.LastSeen).TotalMilliseconds > RemoveCombatantMs).Select(kv => kv.Key).ToList())
+        // Within a zone ACT never deletes a combatant (the zone change wipes them
+        // all — ZoneChanged). Players keep their state until then; NPC ids churn,
+        // so long-gone ones are dropped to bound memory.
+        foreach (var id in _combatants.Where(kv => (kv.Key & 0xF0000000) != 0x10000000
+                     && (now - kv.Value.LastSeen).TotalMilliseconds > RemoveCombatantMs).Select(kv => kv.Key).ToList())
             _combatants.Remove(id);
 
         foreach (var c in _combatants.Values)
@@ -882,6 +945,50 @@ public sealed class ActEngine
                 c.PendingApply.Remove(k);
             foreach (var k in c.LastRefresh.Where(kv => !c.Seen.ContainsKey(kv.Key)).Select(kv => kv.Key).ToList())
                 c.LastRefresh.Remove(k);
+        }
+    }
+
+    // ── Persistence across plugin reloads ─────────────────────────────────────
+    // ACT runs continuously; the plugin reloads on every update. Players' tracking
+    // is saved on unload and restored on load so a reload doesn't wipe history ACT
+    // still has.
+    public sealed class SavedTracking
+    {
+        public uint      ZoneId;
+        public uint      Id;
+        public byte      Level;
+        public uint      JobId;
+        public double    CritRate, DhRate;
+        public int       CritSwings, DhSwings, DamageIndex, HealIndex;
+        public double?[] DamageHistory = Array.Empty<double?>();
+        public double?[] HealHistory   = Array.Empty<double?>();
+    }
+
+    public List<SavedTracking> ExportTracking() => _combatants.Values
+        .Where(c => (c.Id & 0xF0000000) == 0x10000000 && c.Known)
+        .Select(c => new SavedTracking
+        {
+            ZoneId = ZoneId, Id = c.Id, Level = c.Level, JobId = c.JobId,
+            CritRate = c.Tracking.CriticalDamageRate, CritSwings = c.Tracking.CriticalDamageRateSwings,
+            DhRate = c.Tracking.DirectHitRate, DhSwings = c.Tracking.DirectHitRateSwings,
+            DamageIndex = c.Tracking.DamagePotencyHistoryIndex, HealIndex = c.Tracking.HealPotencyHistoryIndex,
+            DamageHistory = (double?[])c.Tracking.DamagePotencyHistory.Clone(),
+            HealHistory   = (double?[])c.Tracking.HealPotencyHistory.Clone(),
+        }).ToList();
+
+    public void ImportTracking(IEnumerable<SavedTracking> saved)
+    {
+        // Only history from this same zone visit is still valid in ACT's terms.
+        foreach (var s in saved.Where(x => x.ZoneId == ZoneId))
+        {
+            var c = Get(s.Id);
+            c.Level = s.Level; c.JobId = s.JobId; c.Known = true;
+            var t = c.Tracking;
+            t.CriticalDamageRate = s.CritRate; t.CriticalDamageRateSwings = s.CritSwings;
+            t.DirectHitRate = s.DhRate;        t.DirectHitRateSwings = s.DhSwings;
+            t.DamagePotencyHistoryIndex = s.DamageIndex; t.HealPotencyHistoryIndex = s.HealIndex;
+            Array.Copy(s.DamageHistory, t.DamagePotencyHistory, Math.Min(s.DamageHistory.Length, t.DamagePotencyHistory.Length));
+            Array.Copy(s.HealHistory,   t.HealPotencyHistory,   Math.Min(s.HealHistory.Length,   t.HealPotencyHistory.Length));
         }
     }
 

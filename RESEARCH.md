@@ -1516,6 +1516,21 @@ the next frame, after the poll, as ACT defers them to its next log line.
 Dancing Green normal raid (0.4.0): 7 of 8 players within ~10 points; Bard +0.12% from false
 refreshes under the old 1 s rule — replaying ACT's log for the same fight gave ACT's exact number.
 
+### State lifecycle (part of the algorithm)
+
+Per-player crit/DH rates and the median damage per potency are running histories, so when ACT
+starts and resets them changes every estimate (BROKEN.md #19):
+
+| ACT event | ACT does | Plugin (live) |
+|---|---|---|
+| Zone change (line 01, new zone id) | wipe **all** combatants | `ActEngine.ZoneChanged` from `TerritoryChanged` |
+| Despawn (line 04) | `CombatantState.Reset`: statuses, estimates, action history, crit/DH rates (potency histories kept) | object missing from the poll → same reset |
+| Re-add with a different job/level (line 03) | same reset | `Observe` |
+| Plugin reload | n/a (ACT doesn't reload) | per-player tracking saved on unload, restored only into the same zone |
+
+The local player never gets a despawn line. A plugin first loaded mid-zone starts its history
+later than ACT did; it converges after the next zone change.
+
 ### Verification — `tools/ActReplay`
 
 Replays an ACT network log through `src/Act` exactly as compiled into the plugin. On the
