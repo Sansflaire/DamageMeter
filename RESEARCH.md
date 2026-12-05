@@ -1508,8 +1508,13 @@ and `.resource.dll` out of the Costura bundle and diff against this description)
 ACT reads packets; the plugin uses the same data from the game's handlers: ActionEffect hook (hits,
 with the raw effect bytes), ActorControl 0x604/0x605 (ticks), and a **per-frame poll of every
 character's status list** standing in for ACT's status add/remove packets (a refresh is detected as
-remaining time jumping up by > 1 s). Combined ticks are processed on the next frame, after the poll,
-as ACT defers them to its next log line.
+a status-apply entry (EffectKind 14/15) for it in an action packet, or — for statuses applied
+without one — remaining time jumping up by > 3 s; BROKEN.md #16). Combined ticks are processed on
+the next frame, after the poll, as ACT defers them to its next log line.
+
+**Live results:** solo Bard on a dummy (2026-12-04): 1,884,142 in both ACT and ours, exact.
+Dancing Green normal raid (0.4.0): 7 of 8 players within ~10 points; Bard +0.12% from false
+refreshes under the old 1 s rule — replaying ACT's log for the same fight gave ACT's exact number.
 
 ### Verification — `tools/ActReplay`
 

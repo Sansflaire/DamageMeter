@@ -1201,7 +1201,15 @@ public sealed class CombatTracker : IDisposable
               .Append(",\"dhRate\":").Append(c.DhRate.ToString("F3", System.Globalization.CultureInfo.InvariantCulture))
               .Append(",\"simulatedDots\":").Append(c.SimCount).Append('}');
         }
-        return sb.Append("]}").ToString();
+        sb.Append("],\"statusAdds\":{");
+        first = true;
+        foreach (var (id, n) in _act.AddCounts.OrderByDescending(kv => kv.Value).Take(40))
+        {
+            if (!first) sb.Append(',');
+            first = false;
+            sb.Append('"').Append(CombatLog.Esc(_statusTicks.Name(id))).Append(" #").Append(id).Append("\":").Append(n);
+        }
+        return sb.Append("}}").ToString();
     }
 
     private void CreditTick(CombatSession session, uint sourceId, uint targetId, uint statusId,

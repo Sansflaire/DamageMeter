@@ -448,3 +448,26 @@ would have failed to compile (or, worse, with a different layout, shipped withou
 - **Anchor ignore entries meant for one root folder with a leading `/`** (`/ACT/`).
 - **After adding a new source folder, run `git status --untracked-files=all <folder>` before
   committing.** A folder that doesn't appear is ignored — `git check-ignore -v <file>` names the rule.
+
+---
+
+## 16. Guessed a 1 s "refresh" threshold for the live status poll — the Bard read high in party fights
+
+**Date:** shipped 2026-12-04 (0.4.0), found 2026-12-05 on the Dancing Green normal raid.
+
+**What:** ACT-compatible mode matched ACT exactly solo and within ~10 points for 7 of 8 raid players,
+but the Bard was +16,262 (+0.12%) and one WHM +1,173. Replaying ACT's own log through the same
+engine gave the Bard's DoTs 961,843 — ACT's number — while live credited 978,105. The maths was
+right; the live input differed.
+
+**Why:** ACT is told explicitly when a status is applied. The live plugin infers it by polling, and
+I picked "remaining time jumped up by more than 1 s" as a refresh without measuring how the
+client's timers actually move. A false "refresh" re-snapshots the DoT under whatever buffs are up
+*now* — and a Bard keeps several up — inflating the estimate.
+
+**Rule going forward:**
+- **The status-apply entry in the action packet (EffectKind 14/15) is the refresh signal**, as ACT's
+  is; the timer heuristic only covers statuses applied without one, and needs a > 3 s jump.
+- **Measure a heuristic's input before choosing its threshold.** `/debug/act` now reports how many
+  (re)applications the poll saw per status; compare with ACT's line-26 count for the same fight
+  (Dancing Green reference: Caustic Bite 12, Stormbite 12 for the Bard).

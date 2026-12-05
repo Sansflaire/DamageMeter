@@ -137,6 +137,9 @@ public sealed class ActEngine
         public readonly Tracking                   Tracking        = new();
         // Poll bookkeeping: what the status list looked like last frame.
         public readonly Dictionary<(uint Source, uint Status), (float Remaining, ushort Param, DateTime At)> Seen = new();
+        // Status-apply entries (EffectKind 14/15) seen in an action on this
+        // character: the server's own "applied/refreshed" signal, consumed by the next poll.
+        public readonly Dictionary<(uint Source, uint Status), DateTime> PendingApply = new();
     }
 
     /// <summary>One credited DoT/HoT tick in ACT's terms.</summary>
@@ -228,6 +231,13 @@ public sealed class ActEngine
         {
             if (e.IsDamage)    ApplyDamageStrategies(ae, new HitEntry(e));
             else if (e.IsHeal) ApplyHealStrategies(ae, new HitEntry(e));
+        }
+        // Remember every status this action applied, so the status poll can treat
+        // the next sighting as a real (re)application — ACT gets an explicit packet.
+        foreach (var e in effects)
+        {
+            if (e.Kind == 14) Get(targetId).PendingApply[(sourceId, e.Value)] = ts;      // on the target
+            else if (e.Kind == 15) Get(sourceId).PendingApply[(sourceId, e.Value)] = ts; // on the caster
         }
         Find(sourceId)?.ActionEffects.Add(ae);
         if (targetId != sourceId) Find(targetId)?.ActionEffects.Add(ae);
@@ -539,6 +549,12 @@ public sealed class ActEngine
     // ── Status add / refresh / remove (from the per-frame status poll) ────────
     /// <summary>Feed one character's live status list. Detects what ACT gets as
     /// status-add packets (new, refreshed, or re-stacked) and removals.</summary>
+    private const double PendingApplyWindowSeconds = 3.0;
+    private const double RefreshJumpSeconds        = 3.0;
+
+    /// <summary>Count of status (re)applications seen, by status id — for /debug/act.</summary>
+    public Dictionary<uint, int> AddCounts { get; } = new();
+
     public void SyncStatuses(uint targetId, IEnumerable<(uint StatusId, uint SourceId, float Remaining, ushort Param)> statuses, DateTime now)
     {
         var target = Get(targetId);
@@ -548,14 +564,21 @@ public sealed class ActEngine
             if (statusId == 0) continue;
             var key = (sourceId, statusId);
             present.Add(key);
+            bool applied = target.PendingApply.TryGetValue(key, out var appliedAt)
+                           && (now - appliedAt).TotalSeconds <= PendingApplyWindowSeconds;
+            if (applied) target.PendingApply.Remove(key);
             if (!target.Seen.TryGetValue(key, out var prev))
             {
                 AddOrUpdateStatus(now, target, sourceId, statusId, Math.Max(0, remaining), param);
             }
             else
             {
+                // Refresh = an apply entry for this status, or (for statuses applied
+                // without one) the timer jumping well past a client/server re-sync.
+                // A 1 s threshold mistook re-syncs for refreshes and re-snapshotted
+                // DoTs under later buffs (Bard +0.12% vs ACT, 2026-12-05).
                 var expected = prev.Remaining - (now - prev.At).TotalSeconds;
-                bool refreshed = remaining > 0 && remaining > expected + 1.0;
+                bool refreshed = applied || (remaining > 0 && remaining > expected + RefreshJumpSeconds);
                 // A stack change re-sends the status in ACT, but only buffs care:
                 // re-adding a DoT would restart its simulated tick count.
                 bool restacked = param != prev.Param && _defs.Status(statusId)?.TimeProc == null;
@@ -584,6 +607,7 @@ public sealed class ActEngine
 
     private void AddOrUpdateStatus(DateTime ts, CombatantState target, uint sourceId, uint statusId, double duration, ushort param)
     {
+        AddCounts[statusId] = AddCounts.GetValueOrDefault(statusId) + 1;
         var source = Find(sourceId);
         var ae = FindApplyingActionEffect(source, target, statusId);
         var st = target.StatusEffects.FirstOrDefault(x => x.SourceId == sourceId && x.StatusId == statusId);
@@ -804,6 +828,8 @@ public sealed class ActEngine
                 }
             }
             c.ActionEffects.RemoveAll(a => (now - a.Timestamp).TotalMilliseconds > ActionTimeoutMs);
+            foreach (var k in c.PendingApply.Where(kv => (now - kv.Value).TotalSeconds > PendingApplyWindowSeconds).Select(kv => kv.Key).ToList())
+                c.PendingApply.Remove(k);
         }
     }
 
