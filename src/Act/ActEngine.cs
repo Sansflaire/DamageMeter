@@ -141,6 +141,7 @@ public sealed class ActEngine
         // Status-apply entries (EffectKind 14/15) seen in an action on this
         // character: the server's own "applied/refreshed" signal, consumed by the next poll.
         public readonly Dictionary<(uint Source, uint Status), DateTime> PendingApply = new();
+        public readonly Dictionary<(uint Source, uint Status), DateTime> LastRefresh  = new();
     }
 
     /// <summary>One credited DoT/HoT tick in ACT's terms.</summary>
@@ -594,26 +595,37 @@ public sealed class ActEngine
             if (statusId == 0) continue;
             var key = (sourceId, statusId);
             present.Add(key);
-            bool applied = target.PendingApply.TryGetValue(key, out var appliedAt)
-                           && (now - appliedAt).TotalSeconds <= PendingApplyWindowSeconds;
-            if (applied) target.PendingApply.Remove(key);
+            bool hasMark     = target.PendingApply.TryGetValue(key, out var markedAt);
+            bool markExpired = hasMark && (now - markedAt).TotalSeconds > PendingApplyWindowSeconds;
             if (!target.Seen.TryGetValue(key, out var prev))
             {
                 AddOrUpdateStatus(now, target, sourceId, statusId, Math.Max(0, remaining), param);
+                if (hasMark) target.PendingApply.Remove(key);
+                target.LastRefresh[key] = now;
             }
             else
             {
-                // Refresh = an apply entry for this status, or (for statuses applied
-                // without one) the timer jumping well past a client/server re-sync.
-                // A 1 s threshold mistook re-syncs for refreshes and re-snapshotted
-                // DoTs under later buffs (Bard +0.12% vs ACT, 2026-12-05).
+                // One (re)application = ONE refresh, however it shows up. The apply
+                // entry in the action packet arrives first; the status list's timer
+                // catches up ~0.6 s later. Refreshing on both re-created every DoT
+                // twice and restarted its tick count (BROKEN.md #18), so a mark waits
+                // for the timer to jump (or for its window to run out) and fires once.
                 var expected = prev.Remaining - (now - prev.At).TotalSeconds;
-                bool refreshed = applied || (remaining > 0 && remaining > expected + RefreshJumpSeconds);
+                bool jumped  = remaining > 0 && remaining > expected + 1.0;
+                bool sinceLastRefresh = !target.LastRefresh.TryGetValue(key, out var lastRefresh)
+                                        || (now - lastRefresh).TotalSeconds > PendingApplyWindowSeconds;
+                bool refreshed = hasMark
+                    ? jumped || markExpired
+                    : sinceLastRefresh && remaining > 0 && remaining > expected + RefreshJumpSeconds;
                 // A stack change re-sends the status in ACT, but only buffs care:
                 // re-adding a DoT would restart its simulated tick count.
                 bool restacked = param != prev.Param && _defs.Status(statusId)?.TimeProc == null;
                 if (refreshed || restacked)
+                {
                     AddOrUpdateStatus(now, target, sourceId, statusId, Math.Max(0, remaining), param);
+                    target.LastRefresh[key] = now;
+                }
+                if (hasMark && refreshed) target.PendingApply.Remove(key);
             }
             target.Seen[key] = (remaining, param, now);
         }
@@ -865,8 +877,11 @@ public sealed class ActEngine
                 }
             }
             c.ActionEffects.RemoveAll(a => (now - a.Timestamp).TotalMilliseconds > ActionTimeoutMs);
-            foreach (var k in c.PendingApply.Where(kv => (now - kv.Value).TotalSeconds > PendingApplyWindowSeconds).Select(kv => kv.Key).ToList())
+            // Marks are consumed by the poll; drop only ones whose status never appeared.
+            foreach (var k in c.PendingApply.Where(kv => (now - kv.Value).TotalSeconds > 10).Select(kv => kv.Key).ToList())
                 c.PendingApply.Remove(k);
+            foreach (var k in c.LastRefresh.Where(kv => !c.Seen.ContainsKey(kv.Key)).Select(kv => kv.Key).ToList())
+                c.LastRefresh.Remove(k);
         }
     }
 

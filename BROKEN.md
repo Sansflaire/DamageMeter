@@ -494,3 +494,27 @@ raids to find, one at a time, problems the code structure already showed.
 - **When porting an event-driven system onto polling, list every place the original relies on
   event order and check each one before asking for live data.** Live runs are expensive for
   Sansflaire; desk-check first.
+
+---
+
+## 18. My refresh fix (#16) refreshed every DoT twice — live ACT mode ran high again
+
+**Date:** shipped 2026-12-05 (0.4.1), found the same day on a trial (Recollection), using the
+per-estimate trace added in 0.4.2.
+
+**What:** Live ACT-mode DoT credit vs a replay of ACT's log for the same window: Bard (local)
++3.4%, AST +1.7%, others +0.2–0.6%. The trace showed the *estimates* were nearly identical to
+ACT's (the real tick's low byte pins them) — but live created **34** estimates for the Bard where ACT
+created **18**: every application twice, ~0.6 s apart.
+
+**Why:** #16 made the status-apply entry a refresh signal but left the timer-jump rule in place. The
+apply entry arrives first; the status list's timer catches up ~0.6 s later and jumps — a second
+"refresh". Each re-creation resets the estimate's used-tick count, so ticks ACT stops crediting
+(MaxTicks reached) kept being credited live. I declared #16 fixed after one raid where the Bard
+happened to land within 0.003%, without checking how many times each DoT was created.
+
+**Rule going forward:**
+- **One application, one refresh:** an apply mark waits for the timer jump (or 3 s) and fires once;
+  a bare timer jump within 3 s of a refresh is ignored.
+- **Verify the mechanism, not just the total.** A total can match by coincidence; compare the
+  per-estimate trace (`actsim` events vs `tools/ActReplay` trace) — count and values.
