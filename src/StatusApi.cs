@@ -41,6 +41,7 @@ namespace DamageMeter;
 ///   GET /set/showplayerserver?v=true      → toggle @Server suffix
 ///   GET /set/showfullname?v=true          → toggle full vs initials display
 ///   GET /set/showjobicon?v=true           → toggle job icon in meter rows
+///   GET /set/showoverhealbar?v=true       → toggle the yellow overheal section on healing bars
 ///   GET /set/lockwindow?v=true            → lock/unlock window position + size
 ///   GET /set/opacity?v=0.92              → window opacity (0.1 – 1.0)
 ///   GET /set/rowheight?v=22              → meter row height in px (16 – 40)
@@ -276,6 +277,10 @@ internal sealed class StatusApi : IDisposable
                 if (TryBoolQ(q, "v", out bool sfn)) { c.ShowFullName = sfn; Save(); }
                 return $"{{\"showFullName\":{B(c.ShowFullName)}}}";
 
+            case "/set/showoverhealbar":
+                if (TryBoolQ(q, "v", out bool sob)) { c.ShowOverhealOnHealingBar = sob; Save(); }
+                return $"{{\"showOverhealOnHealingBar\":{B(c.ShowOverhealOnHealingBar)}}}";
+
             case "/set/showjobicon":
                 if (TryBoolQ(q, "v", out bool sji)) { c.ShowJobIcon = sji; Save(); }
                 return $"{{\"showJobIcon\":{B(c.ShowJobIcon)}}}";
@@ -403,6 +408,7 @@ internal sealed class StatusApi : IDisposable
           "showPlayerServer": {{B(c.ShowPlayerServer)}},
           "showFullName": {{B(c.ShowFullName)}},
           "showJobIcon": {{B(c.ShowJobIcon)}},
+          "showOverhealOnHealingBar": {{B(c.ShowOverhealOnHealingBar)}},
           "lockWindow": {{B(c.LockWindow)}},
           "opacity": {{F(c.Opacity)}},
           "rowHeight": {{F(c.RowHeight)}},

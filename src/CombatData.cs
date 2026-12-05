@@ -122,6 +122,17 @@ public class CombatantData
     public long TotalAvoidableDamageTaken { get; set; }
     public int  Deaths                    { get; set; }
 
+    /// True in the ACT view, where Healing Done follows ACT and already includes overheal.
+    [Newtonsoft.Json.JsonIgnore]
+    public bool HealingIncludesOverheal   { get; set; }
+
+    /// Effective healing and total healing (effective + overheal), whichever
+    /// definition TotalHealingDone uses.
+    [Newtonsoft.Json.JsonIgnore]
+    public long EffectiveHealing => HealingIncludesOverheal ? TotalHealingDone - TotalOverhealingDone : TotalHealingDone;
+    [Newtonsoft.Json.JsonIgnore]
+    public long GrossHealing     => HealingIncludesOverheal ? TotalHealingDone : TotalHealingDone + TotalOverhealingDone;
+
     // ── Per-ability breakdown ─────────────────────────────────────────────────
     /// Abilities this entity used to deal damage (keyed by ActionId).
     public Dictionary<uint, AbilityStats> DamageByAbility     { get; set; } = new();
@@ -170,8 +181,9 @@ public class CombatantData
         var c = ForActCore();
         if (actHeals)
         {
-            c.TotalHealingDone     = ActHealed;
-            c.TotalOverhealingDone = ActOverheal;
+            c.TotalHealingDone        = ActHealed;
+            c.TotalOverhealingDone    = ActOverheal;
+            c.HealingIncludesOverheal = true;
             c.HealingByAbility     = ActHealByAbility;
             c.HealingEvents        = ActHealEvents;
         }

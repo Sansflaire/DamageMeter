@@ -36,6 +36,8 @@ public sealed class Configuration : IPluginConfiguration
     public bool ShowFullName    { get; set; } = true;
     /// Show job icon to the left of each row.
     public bool ShowJobIcon     { get; set; } = true;
+    /// On Healing Done / HPS bars, show overheal as a yellow section after the green effective part.
+    public bool ShowOverhealOnHealingBar { get; set; } = true;
     /// Lock the window in place (no dragging/resizing).
     public bool LockWindow      { get; set; } = false;
 

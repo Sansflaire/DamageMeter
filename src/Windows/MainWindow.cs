@@ -246,6 +246,7 @@ public sealed class MainWindow : IDisposable
             ShowFullName       = Config.ShowFullName,
             ShowPlayerServer   = Config.ShowPlayerServer,
             ShowJobIcon        = Config.ShowJobIcon,
+            ShowOverhealOnHealingBar = Config.ShowOverhealOnHealingBar,
             ShowPercentage     = Config.ShowPercentage,
             BarColorAbgr       = Config.GetBarColor(metric),
             Style              = Config.Style,

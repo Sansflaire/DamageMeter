@@ -112,6 +112,7 @@ public sealed class MeterCanvas : IDisposable
         public bool ShowPlayerServer;
         public bool ShowJobIcon;
         public bool ShowPercentage;
+        public bool ShowOverhealOnHealingBar;
         public uint BarColorAbgr;
         public WindowStyle Style;
         public bool  ShowEncounterTotal;
@@ -279,6 +280,10 @@ public sealed class MeterCanvas : IDisposable
             bool  collapsed = _groupCollapsed.TryGetValue(group.Label, out bool gc) && gc;
 
             double topVal = group.Combatants.Max(c => c.GetValue(metric, dur));
+            // Healing bars are drawn as effective (green) + overheal (yellow), so their
+            // length scales to the largest TOTAL heal in the group, not the largest value.
+            bool   splitHeal = opts.ShowOverhealOnHealingBar && metric is MeterType.HealingDone or MeterType.HPS;
+            double topGross  = splitHeal ? group.Combatants.Max(c => (double)c.GrossHealing) : 0;
 
             if (opts.ShowGroupHeaders)
             {
@@ -303,8 +308,15 @@ public sealed class MeterCanvas : IDisposable
                     var c   = group.Combatants[i];
                     var val = c.GetValue(metric, dur);
                     var pct = topVal > 0 ? val / topVal : 0.0;
+                    double barLen = pct, greenFrac = 1.0;
+                    if (splitHeal)
+                    {
+                        barLen    = topGross > 0 ? c.GrossHealing / topGross : 0.0;
+                        greenFrac = c.GrossHealing > 0 ? (double)c.EffectiveHealing / c.GrossHealing : 1.0;
+                    }
 
-                    DrawRow(canvas, c, i + 1, i, group.Accent, w, rowY, val, pct, metric, localEntityId, opts, dt, rowH);
+                    DrawRow(canvas, c, i + 1, i, group.Accent, w, rowY, val, pct, metric, localEntityId, opts, dt, rowH,
+                            barLen, greenFrac);
                     _hitRows.Add((rowY, rowH, c));
                     rowY += rowH;
                 }
@@ -521,8 +533,12 @@ public sealed class MeterCanvas : IDisposable
     private void DrawRow(
         SKCanvas canvas, CombatantData c, int rank, int rowIdx,
         SKColor accent, int w, float y, double val, double pct, MeterType metric,
-        uint localEntityId, DisplayOptions opts, float dt, float rowH = RowH)
+        uint localEntityId, DisplayOptions opts, float dt, float rowH = RowH,
+        double barLen = -1, double greenFrac = 1.0)
     {
+        // barLen: bar length (defaults to pct). greenFrac < 1 splits the bar into the
+        // normal colour (left, effective healing) and OverhealColor (right, overheal).
+        if (barLen < 0) barLen = pct;
         bool    isLocal  = localEntityId != 0 && c.EntityId == localEntityId;
         SKColor barColor = EnsureBright(AbgrToSkColor(opts.BarColorAbgr));
 
@@ -560,7 +576,7 @@ public sealed class MeterCanvas : IDisposable
 
         if (opts.Style == WindowStyle.Minimal)
         {
-            DrawRowMinimal(canvas, c, rank, rowIdx, w, y, rowH, val, pct, metric, opts, barColor);
+            DrawRowMinimal(canvas, c, rank, rowIdx, w, y, rowH, val, pct, metric, opts, barColor, barLen, greenFrac);
             canvas.RestoreToCount(rowSave);
             return;
         }
@@ -641,10 +657,18 @@ public sealed class MeterCanvas : IDisposable
         float barY     = cardY + CardH - BarPadB - BarH;
 
         // Fill bar (rounded, proportional — no ghost track)
-        if (pct > 0.001)
+        if (barLen > 0.001)
         {
-            float barFillW = barMaxW * (float)pct;
+            float barFillW = barMaxW * (float)barLen;
             var   barRect  = SKRect.Create(barX, barY, barFillW, BarH);
+
+            // Overheal: the whole bar first in yellow, then the effective part over it.
+            if (greenFrac < 0.999)
+            {
+                DrawGradientBar(canvas, barRect, OverhealColor);
+                canvas.Save();
+                canvas.ClipRect(SKRect.Create(barX, barY - 1, barFillW * (float)greenFrac, BarH + 2));
+            }
 
             // Top-to-bottom gradient: lighter barColor → darker barColor
             SKColor barLight = new(
@@ -673,6 +697,8 @@ public sealed class MeterCanvas : IDisposable
 
             // Breathing Pulse Glow (Panache technique) — lighter barColor → white
             DrawBarPulseGlow(canvas, barRect, BarR, barColor, _animTime);
+
+            if (greenFrac < 0.999) canvas.Restore();
         }
 
         // ── 5. Rank number (top-left of card) ────────────────────────────────
@@ -766,8 +792,9 @@ public sealed class MeterCanvas : IDisposable
     // ── Minimal row (single-line condensed) ──────────────────────────────────
     private void DrawRowMinimal(SKCanvas canvas, CombatantData c, int rank, int rowIdx, int w,
         float y, float rowH, double val, double pct, MeterType metric,
-        DisplayOptions opts, SKColor barColor)
+        DisplayOptions opts, SKColor barColor, double barLen = -1, double greenFrac = 1.0)
     {
+        if (barLen < 0) barLen = pct;
         const float IconSz  = 18f;  // small job icon size
         const float RankSzM = 11f;  // rank font size
         const float NameSzM = 11f;  // name font size
@@ -785,11 +812,17 @@ public sealed class MeterCanvas : IDisposable
         canvas.DrawRect(SKRect.Create(0, y, w, rowH), _p);
 
         // Bar as background fill (proportional width, within effW)
-        if (pct > 0.001)
+        if (barLen > 0.001)
         {
-            float barFillW = effW * (float)pct;
+            float barFillW = effW * (float)barLen;
+            float greenW   = barFillW * (float)greenFrac;
             _p.Color = barColor.WithAlpha(0x55);
-            canvas.DrawRect(SKRect.Create(0, y, barFillW, rowH), _p);
+            canvas.DrawRect(SKRect.Create(0, y, greenW, rowH), _p);
+            if (greenW < barFillW)
+            {
+                _p.Color = OverhealColor.WithAlpha(0x55);
+                canvas.DrawRect(SKRect.Create(greenW, y, barFillW - greenW, rowH), _p);
+            }
         }
 
         // Bottom separator
@@ -851,6 +884,23 @@ public sealed class MeterCanvas : IDisposable
     }
 
     // ── Bar Breathing Pulse Glow (Panache DrawPulseGlow technique) ───────────
+    // Overheal share of a healing bar (yellow/amber).
+    private static readonly SKColor OverhealColor = new(0xE8, 0xC2, 0x3A, 0xFF);
+
+    /// <summary>A bar in the standard top-to-bottom gradient of <paramref name="color"/>.</summary>
+    private void DrawGradientBar(SKCanvas canvas, SKRect rect, SKColor color)
+    {
+        SKColor light = new(
+            (byte)Math.Min(255, color.Red   + (255 - color.Red)   * 0.22f),
+            (byte)Math.Min(255, color.Green + (255 - color.Green) * 0.22f),
+            (byte)Math.Min(255, color.Blue  + (255 - color.Blue)  * 0.22f), 0xFF);
+        SKColor dark = new((byte)(color.Red * 0.45f), (byte)(color.Green * 0.45f), (byte)(color.Blue * 0.45f), 0xFF);
+        _p.Shader = SKShader.CreateLinearGradient(
+            new SKPoint(0, rect.Top), new SKPoint(0, rect.Bottom), new[] { light, dark }, SKShaderTileMode.Clamp);
+        canvas.DrawRoundRect(rect, BarR, BarR, _p);
+        _p.Shader = null;
+    }
+
     private void DrawBarPulseGlow(SKCanvas canvas, SKRect barRect, float r, SKColor barColor, float time)
     {
         // pulse: 0→1 smooth sine — speed halved (π × 0.75), intensity ~0.08

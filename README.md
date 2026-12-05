@@ -45,6 +45,9 @@ Both are recorded for every fight, so switching also changes how past fights rea
 ### Breakdown Popup
 Right-click a row: per-ability hits, total, per-second, average, min / max, **crit % and direct-hit %**, overheal, damage taken, and a **Deaths** tab showing the last 12 seconds before each death (every hit and heal, with HP % after each).
 
+### Overheal on healing bars
+On the Healing Done and HPS meters each bar shows the player's total healing: **green** is effective healing, **yellow** is overheal. Turn it off in Settings → Display ("Show overheal on healing bars"). Overhealing also has its own meter.
+
 ### Bar Colors
 Red for damage, green for healing, blue for damage taken — all fully customizable per type.
 

@@ -89,6 +89,15 @@ public sealed class SettingsWindow : IDisposable
             Save();
         }
 
+        var showOverheal = Config.ShowOverhealOnHealingBar;
+        if (ImGui.Checkbox("Show overheal on healing bars", ref showOverheal))
+        {
+            Config.ShowOverhealOnHealingBar = showOverheal;
+            Save();
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Healing Done / HPS bars: green = effective healing, yellow = overheal.");
+
         ImGui.Spacing();
         ImGui.TextColored(new Vector4(1f, 0.8f, 0.3f, 1f), "Values");
         ImGui.Separator();
