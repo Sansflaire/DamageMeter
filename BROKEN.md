@@ -471,3 +471,26 @@ client's timers actually move. A false "refresh" re-snapshots the DoT under what
 - **Measure a heuristic's input before choosing its threshold.** `/debug/act` now reports how many
   (re)applications the poll saw per status; compare with ACT's line-26 count for the same fight
   (Dancing Green reference: Caustic Bite 12, Stormbite 12 for the Bard).
+
+---
+
+## 17. DoT estimates were created mid-poll, before same-frame buffs on the caster were read
+
+**Date:** shipped 2026-12-04 (0.4.0), found 2026-12-05 after the second Dancing Green comparison.
+
+**What:** ACT-compatible mode read the BLM −0.25% and a WHM −0.35% vs ACT, with the same tick
+counts as a replay of ACT's log but ~2–3% lower estimates per tick. Their replayed estimates carry
+party buffs (Radiant Finale, Divination).
+
+**Why:** The live poll walks the object table and created a DoT's estimate the moment it reached the
+enemy. If a party buff landed on the caster in the same frame and the caster sits later in the
+object table, the estimate missed the buff. ACT never sees this: its events arrive in order. I
+ported ACT's logic but not its ordering guarantee — and then asked Sansflaire for three ten-minute
+raids to find, one at a time, problems the code structure already showed.
+
+**Rule going forward:**
+- **The status poll is a batch: create estimates only after the whole frame is read**
+  (`ActEngine.BeginPoll/EndPoll`).
+- **When porting an event-driven system onto polling, list every place the original relies on
+  event order and check each one before asking for live data.** Live runs are expensive for
+  Sansflaire; desk-check first.

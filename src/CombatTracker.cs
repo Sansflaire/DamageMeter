@@ -1076,12 +1076,17 @@ public sealed class CombatTracker : IDisposable
         if (ActiveSession == null && !localInCombat && nowMs < _nextActPollMs && _actTickQueue.Count == 0) return;
         _nextActPollMs = nowMs + 250;
 
-        foreach (var obj in _objectTable)
+        _act.BeginPoll();
+        try
         {
-            if (obj is not IBattleChara bc || bc.EntityId == 0 || bc.EntityId == NoOwnerSentinel) continue;
-            _act.Observe(bc.EntityId, bc.Level, bc.ClassJob.RowId, now);
-            _act.SyncStatuses(bc.EntityId, StatusTuples(bc), now);
+            foreach (var obj in _objectTable)
+            {
+                if (obj is not IBattleChara bc || bc.EntityId == 0 || bc.EntityId == NoOwnerSentinel) continue;
+                _act.Observe(bc.EntityId, bc.Level, bc.ClassJob.RowId, now);
+                _act.SyncStatuses(bc.EntityId, StatusTuples(bc), now);
+            }
         }
+        finally { _act.EndPoll(); }
 
         if (_actTickQueue.Count > 0)
         {

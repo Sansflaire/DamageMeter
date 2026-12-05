@@ -569,6 +569,22 @@ public sealed class ActEngine
     /// <summary>Count of status (re)applications seen, by status id — for /debug/act.</summary>
     public Dictionary<uint, int> AddCounts { get; } = new();
 
+    private List<(CombatantState Target, StatusEffect Status)>? _pollDeferred;
+
+    /// <summary>Start of one frame's status poll; DoT estimates wait for <see cref="EndPoll"/>.</summary>
+    public void BeginPoll() => _pollDeferred = new();
+
+    /// <summary>End of the poll: create the estimates for everything (re)applied this frame.</summary>
+    public void EndPoll()
+    {
+        var pending = _pollDeferred;
+        _pollDeferred = null;
+        if (pending == null) return;
+        foreach (var (target, st) in pending)
+            if (target.StatusEffects.Contains(st))
+                CreateSimulatedDamageState(target, st);
+    }
+
     public void SyncStatuses(uint targetId, IEnumerable<(uint StatusId, uint SourceId, float Remaining, ushort Param)> statuses, DateTime now)
     {
         var target = Get(targetId);
@@ -652,7 +668,11 @@ public sealed class ActEngine
                 st.EffectByte2 = entry.Param0;
             }
         }
-        CreateSimulatedDamageState(target, st);
+        // During a poll, wait until every character's statuses are read: a DoT seen
+        // early in the loop must still get buffs that landed on its caster in the same
+        // frame (BROKEN.md #17). A log replay calls in event order and runs it at once.
+        if (_pollDeferred != null) _pollDeferred.Add((target, st));
+        else CreateSimulatedDamageState(target, st);
     }
 
     private ActionEffect? FindApplyingActionEffect(CombatantState? source, CombatantState target, uint statusId)
