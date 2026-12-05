@@ -1547,6 +1547,24 @@ credit (ACT total from OverlayPlugin minus ACT's direct hits from the same log):
 
 Status-tagged DoTs (Salted Earth, Wildfire) are real values in both and match to the point.
 
+### Healing in ACT's terms (0.4.6)
+
+ACT-compatible mode keeps its own heal ledger, filled from the engine's port of ACT's heal chain:
+
+- **"Healed" includes overheal** (ACT stores the full amount and overheal as a tag); HPS too.
+  DamageMeter mode keeps effective healing.
+- **Overheal (ACT's OverHeals):** missing HP of the ActionEffect's *target*, unless a proc retargeted
+  the heal to the caster. So a self-heal on an attack is measured against the enemy — little overheal
+  shows. DamageMeter mode measures against the healed player.
+- **Attribution:** ProcHeal (HealOnDamageDealt / HealOnDamageReceived / HealOnHealCast statuses credit
+  the status owner), Clemency's self-heal, and UnknownProcHeal (unclaimed extra heal entries go to an
+  "Unknown" combatant). Pets merge into owners; Limit Break separate.
+- Status-tagged HoTs: credited to their source, overheal against the tick-time HP; combined HoTs:
+  the engine's estimates.
+
+Not yet confirmed against ACT's screen (only against the replay of its log) — `tools/act_compare.py`
+prints every column on the next group fight.
+
 ### Not ported (no effect on DoT/HoT credit)
 
 Damage shields, Kardion/Pneuma special cases, Echo (old-content buff read from chat), and ACT's

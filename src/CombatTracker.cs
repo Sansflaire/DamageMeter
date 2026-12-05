@@ -484,7 +484,8 @@ public sealed class CombatTracker : IDisposable
             IsSummary     = true,
             PullCount     = pulls.Count,
             ActiveSeconds = pulls.Sum(p => p.DurationSeconds),
-            HasActLedger  = pulls.All(p => p.HasActLedger),
+            HasActLedger     = pulls.All(p => p.HasActLedger),
+            HasActHealLedger = pulls.All(p => p.HasActHealLedger),
         };
 
         foreach (var pull in pulls)
@@ -527,6 +528,10 @@ public sealed class CombatTracker : IDisposable
                 MergeAbilities(dst.ActDamageByAbility,      src.ActDamageByAbility);
                 MergeAbilities(dst.ActHealingByAbility,     src.ActHealingByAbility);
                 MergeAbilities(dst.ActDamageTakenByAbility, src.ActDamageTakenByAbility);
+                MergeAbilities(dst.ActHealByAbility,        src.ActHealByAbility);
+                dst.ActHealed   += src.ActHealed;
+                dst.ActOverheal += src.ActOverheal;
+                foreach (var ev in src.ActHealEvents) dst.ActHealEvents.Add((ev.TickMs + offset, ev.Amount));
                 foreach (var ev in src.DmOnlyDamageEvents)  dst.DmOnlyDamageEvents.Add((ev.TickMs + offset, ev.Amount));
                 foreach (var ev in src.DmOnlyHealingEvents) dst.DmOnlyHealingEvents.Add((ev.TickMs + offset, ev.Amount));
                 foreach (var ev in src.ActDamageEvents)     dst.ActDamageEvents.Add((ev.TickMs + offset, ev.Amount));
@@ -593,7 +598,8 @@ public sealed class CombatTracker : IDisposable
             Id           = CombatSession.MakeId(zone, now),
             ZoneName     = zone,
             StartTime    = now,
-            HasActLedger = _act != null,
+            HasActLedger     = _act != null,
+            HasActHealLedger = _act != null,
         };
         // Open per-session JSONL combat log. Lets us replay any fight to
         // diagnose missing-damage bugs.
@@ -950,6 +956,16 @@ public sealed class CombatTracker : IDisposable
         if (statusId != 0)
         {
             CreditTick(session, sourceId, targetId, statusId, amount, heal, tickMs);
+            // ACT's AddGroundAoeEntry: a status-tagged HoT is credited to its source,
+            // overheal against the target's HP at the tick.
+            if (heal && _act != null && sourceId is not (0 or NoOwnerSentinel)
+                && ResolveCombatant(session, sourceId) is { } hotSource)
+            {
+                var t = _objectTable.SearchByEntityId(targetId) as ICharacter;
+                long missing = t != null && t.CurrentHp < t.MaxHp ? t.MaxHp - t.CurrentHp : 0;
+                RecordActHeal(session, hotSource, StatusAbilityBase + statusId,
+                    $"{_statusTicks.Name(statusId)} (HoT)", amount, amount >= missing ? amount - missing : 0, crit: false, tick: true);
+            }
             return;
         }
 
@@ -1199,9 +1215,23 @@ public sealed class CombatTracker : IDisposable
                 });
             }
             if (list.Count == 0) continue;
-            var target = _objectTable.SearchByEntityId(targetId) as ICharacter;
-            _act.OnActionEffect(now, casterEntityId, actionId, targetId, t, list.ToArray(),
+            var target  = _objectTable.SearchByEntityId(targetId) as ICharacter;
+            var credits = _act.OnActionEffect(now, casterEntityId, actionId, targetId, t, list.ToArray(),
                 target?.CurrentHp ?? 0, target?.MaxHp ?? 0, caster?.CurrentHp ?? 0, caster?.MaxHp ?? 0);
+            if (ActiveSession is { } session && credits.Count > 0)
+            {
+                var isLb = header->ActionType != HeaderActionTypeItem && IsLimitBreakAction(header->ActionId);
+                var abilityId = header->ActionType == HeaderActionTypeItem ? ItemAbilityBase + header->ActionId % 1_000_000 : header->ActionId;
+                var name = header->ActionType == HeaderActionTypeItem ? GetItemName(header->ActionId % 1_000_000) : GetActionName(header->ActionId);
+                foreach (var c in credits)
+                {
+                    var healer = isLb ? GetOrCreateLimitBreakCombatant(session)
+                               : c.Unknown ? GetOrCreateUnknownCombatant(session)
+                               : ResolveCombatant(session, c.SourceId);
+                    if (healer != null)
+                        RecordActHeal(session, healer, abilityId, name, c.Amount, c.Overheal, c.Crit, tick: false);
+                }
+            }
         }
     }
 
@@ -1212,12 +1242,13 @@ public sealed class CombatTracker : IDisposable
         var receiver  = GetOrCreateCombatantById(session, c.TargetId);
         if (c.Heal)
         {
-            if (dealer == null || (receiver?.Type == CombatantType.Enemy && dealer.Type != CombatantType.Enemy)) return;
+            if (dealer == null) return;
             var actual = c.Amount - c.Overheal;
             dealer.ActTickHealing  += actual;
             dealer.ActTickOverheal += c.Overheal;
             dealer.ActHealingEvents.Add((tickMs, actual));
             RecordAbility(dealer.ActHealingByAbility, abilityId, c.Name, actual, c.Overheal, crit: c.Crit, tick: true);
+            RecordActHeal(session, dealer, abilityId, c.Name, c.Amount, c.Overheal, c.Crit, tick: true);
         }
         else
         {
@@ -1234,6 +1265,28 @@ public sealed class CombatTracker : IDisposable
             }
         }
         session.Version++;
+    }
+
+    /// <summary>One heal in ACT's terms: "healed" includes overheal, as ACT shows it.</summary>
+    private void RecordActHeal(CombatSession session, CombatantData healer, uint abilityId, string name,
+                               long amount, long overheal, bool crit, bool tick)
+    {
+        healer.ActHealed   += amount;
+        healer.ActOverheal += overheal;
+        healer.ActHealEvents.Add((SessionMs(session), amount));
+        RecordAbility(healer.ActHealByAbility, abilityId, name, amount, overheal, crit: crit, tick: tick);
+        session.Version++;
+    }
+
+    // ACT's "Unknown" combatant: heals/damage ACT can't attribute (UnknownProcHeal).
+    private const uint UnknownEntityId = 0xFFFF_FFF9;
+
+    private CombatantData GetOrCreateUnknownCombatant(CombatSession session)
+    {
+        if (session.Combatants.TryGetValue(UnknownEntityId, out var existing)) return existing;
+        var data = new CombatantData { EntityId = UnknownEntityId, Name = "Unknown", Type = CombatantType.Unknown };
+        session.Combatants[UnknownEntityId] = data;
+        return data;
     }
 
     private ActActionCategory ActCategory(uint actionId)

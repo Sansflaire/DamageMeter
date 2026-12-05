@@ -155,9 +155,30 @@ public class CombatantData
     public List<(long TickMs, long Amount)> ActDamageEvents  { get; set; } = new();
     public List<(long TickMs, long Amount)> ActHealingEvents { get; set; } = new();
 
+    // Every heal as ACT credits it (0.4.6+): ACT's source attribution (procs,
+    // "Unknown"), ACT's "Healed" which INCLUDES overheal, and ACT's overheal formula.
+    public long ActHealed   { get; set; }
+    public long ActOverheal { get; set; }
+    public Dictionary<uint, AbilityStats>   ActHealByAbility { get; set; } = new();
+    public List<(long TickMs, long Amount)> ActHealEvents    { get; set; } = new();
+
     /// <summary>This combatant as ACT would show it: our-split tick credit
-    /// swapped for ACT's estimate. Everything else is identical.</summary>
-    public CombatantData ForAct() => new()
+    /// swapped for ACT's estimate, and (with a full ACT heal ledger) healing in
+    /// ACT's terms — overheal included, ACT's attribution and overheal maths.</summary>
+    public CombatantData ForAct(bool actHeals)
+    {
+        var c = ForActCore();
+        if (actHeals)
+        {
+            c.TotalHealingDone     = ActHealed;
+            c.TotalOverhealingDone = ActOverheal;
+            c.HealingByAbility     = ActHealByAbility;
+            c.HealingEvents        = ActHealEvents;
+        }
+        return c;
+    }
+
+    private CombatantData ForActCore() => new()
     {
         EntityId   = EntityId, Name = Name, World = World, ClassJobId = ClassJobId, Type = Type, Deaths = Deaths,
         TotalDamageDealt          = TotalDamageDealt     - DmOnlyDamage   + ActTickDamage,
@@ -247,6 +268,8 @@ public class CombatSession
     /// Recorded with both crediting methods (0.4.0+). Older sessions only have
     /// the DamageMeter view and show it in both modes.
     public bool      HasActLedger { get; set; }
+    /// Healing recorded in ACT's terms too (0.4.6+); earlier ACT views use our healing.
+    public bool      HasActHealLedger { get; set; }
     /// Summaries only: summed in-combat time of the merged pulls. The wall-clock
     /// span of a summary includes walking between packs, which would dilute DPS.
     public double    ActiveSeconds { get; set; }
@@ -279,8 +302,9 @@ public class CombatSession
         {
             Id = Id, ZoneName = ZoneName, StartTime = StartTime, EndTime = EndTime, IsSaved = IsSaved,
             IsSummary = IsSummary, PullCount = PullCount, IsWipe = IsWipe, ActiveSeconds = ActiveSeconds,
-            FirstHitTime = FirstHitTime, LastHitTime = LastHitTime, HasActLedger = true, Deaths = Deaths,
-            Combatants = Combatants.ToDictionary(kv => kv.Key, kv => kv.Value.ForAct()),
+            FirstHitTime = FirstHitTime, LastHitTime = LastHitTime, HasActLedger = true,
+            HasActHealLedger = HasActHealLedger, Deaths = Deaths,
+            Combatants = Combatants.ToDictionary(kv => kv.Key, kv => kv.Value.ForAct(HasActHealLedger)),
         };
         _actViewVersion = Version;
         return _actView;

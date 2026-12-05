@@ -2,8 +2,11 @@
 
 Usage: python -I tools/act_compare.py [session_id]
 
-ACT side: OverlayPlugin CombatData (tools/act_overlay.py) — ACT's own displayed numbers,
-including its simulated DoT values. DamageMeter side: http://localhost:17778.
+Every column ACT shows, side by side with DamageMeter in BOTH views:
+  ACT-compatible (should match ACT) and DamageMeter (the game's real numbers).
+ACT's "healed" and HPS include overheal; DamageMeter's own healing is effective
+healing, so its "healed" here is shown as effective + overheal for a like-for-like
+total, and its overheal % is from its own (real-HP) overheal figure.
 Players are matched by name (ACT shows "YOU" for the local player).
 """
 import json, os, sys, urllib.request
@@ -13,7 +16,7 @@ from act_overlay import latest_combat_data
 API = "http://localhost:17778"
 def get(p): return json.load(urllib.request.urlopen(API + p, timeout=10))
 def num(v):
-    try: return float(str(v).replace(",", ""))
+    try: return float(str(v).replace(",", "").replace("%", "").replace("--", "0") or 0)
     except ValueError: return 0.0
 
 act = latest_combat_data(4.0)
@@ -25,25 +28,49 @@ if len(sys.argv) > 1:
 else:
     hist = get("/history/temp"); hist = hist if isinstance(hist, list) else hist.get("sessions", hist)
     sid = hist[0]["id"]
-sess = get(f"/history/{sid}")
 
-print(f"ACT  {enc.get('title')}  duration {enc.get('duration')} ({num(enc.get('DURATION')):.0f}s)  "
-      f"total {int(num(enc.get('damage'))):,}  encdps {num(enc.get('encdps')):,.1f}")
-print(f"DM   {sid}  duration {sess['durationSeconds']}s")
+views = {m: {c["name"]: c for c in get(f"/history/{sid}/combatants?mode={m}")["combatants"]} for m in ("act", "dm")}
+dur = get(f"/history/{sid}?mode=act")["durationSeconds"]
+act_dur = num(enc.get("DURATION"))
+print(f"ACT  {enc.get('title')}  {act_dur:.0f}s   |   DamageMeter {sid}  {dur:.1f}s")
+if abs(act_dur - dur) > 3:
+    print("!! durations differ by more than 3 s - ACT may have split this fight into several encounters;"
+          " totals below are not comparable.")
 
-dm = {c["name"]: c for c in sess["combatants"] if c["type"] == "PartyMember"}
+local = next((c for c in views["act"].values() if c["type"] == "PartyMember" and c["name"] not in act["Combatant"]), None)
+
+def pct(ours, theirs): return (ours - theirs) / theirs * 100 if theirs else 0.0
+
 rows = []
-for name, c in act["Combatant"].items():
-    dmc = dm.get(name)
-    if dmc is None and name == "YOU":
-        # ACT labels the local player "YOU"; match by job.
-        dmc = next((d for d in dm.values() if d["name"] not in act["Combatant"]), None)
-    if dmc is None: continue
-    rows.append((name if name != "YOU" else dmc["name"], c.get("Job", ""),
-                 int(num(c.get("damage"))), dmc["totalDamageDealt"],
-                 num(c.get("encdps")), dmc["dps"]))
-print(f"{'player':22s} {'job':>4} {'ACT dmg':>11} {'DM dmg':>11} {'diff%':>7} {'ACT dps':>9} {'DM dps':>9} {'diff%':>7}")
-for n, job, ad, dd, ap, dp in sorted(rows, key=lambda r: -r[2]):
-    pd = (dd - ad) / ad * 100 if ad else 0
-    pp = (dp - ap) / ap * 100 if ap else 0
-    print(f"{n[:22]:22s} {job:>4} {ad:>11,} {dd:>11,} {pd:>6.2f}% {ap:>9,.1f} {dp:>9,.1f} {pp:>6.2f}%")
+for name, a in act["Combatant"].items():
+    key = local["name"] if name == "YOU" and local else name
+    if key not in views["act"]:
+        continue
+    o, d = views["act"][key], views["dm"][key]
+    rows.append((key, a, o, d))
+rows.sort(key=lambda r: -num(r[1].get("damage")))
+
+def table(title, fmt, getter):
+    print(f"\n{title}")
+    print(f"  {'player':20s} {'ACT':>13} {'ACT-mode':>13} {'diff':>8}   {'DamageMeter':>13}")
+    for key, a, o, d in rows:
+        av, ov, dv = getter(a, o, d)
+        if av == 0 and ov == 0 and dv == 0:
+            continue
+        print(f"  {key[:20]:20s} {fmt(av):>13} {fmt(ov):>13} {pct(ov, av):>+7.2f}%   {fmt(dv):>13}")
+
+whole = lambda v: f"{v:,.0f}"
+dec   = lambda v: f"{v:,.1f}"
+table("Damage dealt", whole, lambda a, o, d: (num(a.get("damage")), o["totalDamageDealt"], d["totalDamageDealt"]))
+table("DPS (encounter)", dec, lambda a, o, d: (num(a.get("encdps")), o["dps"], d["dps"]))
+table("Healed (incl. overheal, ACT's definition)", whole,
+      lambda a, o, d: (num(a.get("healed")), o["totalHealingDone"], d["totalHealingDone"] + d["totalOverhealingDone"]))
+table("HPS (incl. overheal)", dec,
+      lambda a, o, d: (num(a.get("enchps")), o["hps"], (d["totalHealingDone"] + d["totalOverhealingDone"]) / dur if dur else 0))
+table("Overheal %", dec,
+      lambda a, o, d: (num(a.get("OverHealPct")),
+                       o["totalOverhealingDone"] / o["totalHealingDone"] * 100 if o["totalHealingDone"] else 0,
+                       d["totalOverhealingDone"] / (d["totalHealingDone"] + d["totalOverhealingDone"]) * 100
+                       if (d["totalHealingDone"] + d["totalOverhealingDone"]) else 0))
+table("Damage taken", whole, lambda a, o, d: (num(a.get("damagetaken")), o["totalDamageTaken"], d["totalDamageTaken"]))
+table("Deaths", whole, lambda a, o, d: (num(a.get("deaths")), o.get("deaths", 0), d.get("deaths", 0)))

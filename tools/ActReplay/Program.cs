@@ -36,6 +36,19 @@ var tagged = new Dictionary<uint, long>();
 var single = new Dictionary<uint, (long Real, long Sim, int N)>();
 var perStatus = new Dictionary<(uint Src, uint Status), (long Sum, int N)>();
 var pending = new List<(DateTime At, bool Hot, uint Target, long Amount, uint Hp, uint MaxHp)>();
+// Full ACT-style table (optional 6th argument = JSON output path): per combatant
+// damage dealt, healed (ACT counts overheal inside "healed"), overheal, damage
+// taken, deaths — pets merged into owners, Limit Break separate, as ACT shows it.
+var report = new Dictionary<string, Dictionary<string, long>>();
+void Add(string who, string key, long v)
+{
+    if (!report.TryGetValue(who, out var d)) report[who] = d = new();
+    d[key] = d.GetValueOrDefault(key) + v;
+}
+string Who(uint id) => (id & 0xF0000000) == 0x10000000 || owner.ContainsKey(id)
+    ? names.GetValueOrDefault(Own(id), Own(id).ToString("X")) : names.GetValueOrDefault(id, id.ToString("X"));
+bool IsPlayer(uint id) => (Own(id) & 0xF0000000) == 0x10000000;
+long OverHeal(long amount, uint hp, uint max) { long missing = hp <= max ? max - hp : 0; return amount >= missing ? amount - missing : 0; }
 DateTime last = DateTime.MinValue;
 long combinedTotal = 0, simTotal = 0, droppedTicks = 0;
 
@@ -55,6 +68,8 @@ void Flush()
         }
         foreach (var c in credits)
         {
+            if (p.Hot) { Add(Who(c.SourceId), "healed", c.Amount); Add(Who(c.SourceId), "overheal", c.Overheal); }
+            else { Add(Who(c.SourceId), "damage", c.Amount); if (IsPlayer(c.TargetId)) Add(Who(c.TargetId), "taken", c.Amount); }
             var ks = (Own(c.SourceId), c.StatusId);
             perStatus[ks] = (perStatus.GetValueOrDefault(ks).Sum + c.Amount, perStatus.GetValueOrDefault(ks).N + 1);
             var d = p.Hot ? simHot : sim;
@@ -112,13 +127,36 @@ foreach (var line in File.ReadLines(log))
             Seen(Hex(f[2]), ts); Seen(Hex(f[6]), ts);
             uint.TryParse(f[24], out var thp); uint.TryParse(f[25], out var tmax);
             uint.TryParse(f[34], out var shp); uint.TryParse(f[35], out var smax);
-            engine.OnActionEffect(ts, Hex(f[2]), Hex(f[4]), Hex(f[6]), int.Parse(f[45]), entries.ToArray(), thp, tmax, shp, smax);
+            var healCredits = engine.OnActionEffect(ts, Hex(f[2]), Hex(f[4]), Hex(f[6]), int.Parse(f[45]), entries.ToArray(), thp, tmax, shp, smax);
+            if (local >= from)
+            {
+                uint src = Hex(f[2]), tgt = Hex(f[6]), aid = Hex(f[4]);
+                var who = Cat(aid) == ActActionCategory.LimitBreak ? "Limit Break" : Who(src);
+                foreach (var e in entries)
+                {
+                    if (e.Kind is 3 or 5 or 6 && !e.IsSourceEntry)
+                    {
+                        Add(who, "damage", e.Amount);
+                        if (IsPlayer(tgt)) Add(Who(tgt), "taken", e.Amount);
+                    }
+                }
+                // Heals exactly as the engine attributes them (ACT's proc / Unknown / overheal rules).
+                foreach (var hc in healCredits)
+                {
+                    var healer = who == "Limit Break" ? who : hc.Unknown ? "Unknown" : Who(hc.SourceId);
+                    Add(healer, "healed", hc.Amount);
+                    Add(healer, "overheal", hc.Overheal);
+                }
+            }
             break;
         }
         case "26":   // status add: statusId, name, duration, source, srcName, target, tgtName, param
             Seen(Hex(f[5]), ts); Seen(Hex(f[7]), ts);
             engine.StatusAdded(ts, Hex(f[7]), Hex(f[5]), Hex(f[2]),
                 double.Parse(f[4], CultureInfo.InvariantCulture), (ushort)Hex(f[9]));
+            break;
+        case "25" when local >= from:   // death: target, name, killer
+            if (IsPlayer(Hex(f[2]))) Add(Who(Hex(f[2])), "deaths", 1);
             break;
         case "30":
             engine.StatusRemoved(Hex(f[7]), Hex(f[5]), Hex(f[2]));
@@ -132,6 +170,12 @@ foreach (var line in File.ReadLines(log))
             {
                 var src = f.Length > 17 && f[17].Length > 0 ? Own(Hex(f[17])) : 0;
                 if (!hot) tagged[src] = tagged.GetValueOrDefault(src) + amount;
+                uint.TryParse(f[7], out var thp2); uint.TryParse(f[8], out var tmax2);
+                if (src != 0)
+                {
+                    if (hot) { Add(Who(src), "healed", amount); Add(Who(src), "overheal", OverHeal(amount, thp2, tmax2)); }
+                    else { Add(Who(src), "damage", amount); if (IsPlayer(Hex(f[2]))) Add(Who(Hex(f[2])), "taken", amount); }
+                }
                 break;
             }
             if (!hot) combinedTotal += amount;
@@ -155,3 +199,4 @@ Console.WriteLine("per DoT/HoT estimate (source, status): total / ticks");
 foreach (var ((src, st), v) in perStatus.Where(x => (x.Key.Src & 0xF0000000) == 0x10000000).OrderBy(x => x.Key.Src))
     Console.WriteLine($"  {names.GetValueOrDefault(src, src.ToString("X")),-22} {defs.Status(st)?.Name ?? st.ToString(),-22} {v.Sum,10:N0} / {v.N}");
 trace?.Dispose();
+if (args.Length > 5) File.WriteAllText(args[5], JsonConvert.SerializeObject(report, Formatting.Indented));

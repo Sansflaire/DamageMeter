@@ -93,6 +93,7 @@ public sealed class ActEngine
         public string? ProcActionName;
         public uint    ProcSourceId, ProcTargetId;
         public double  SourceCritRate, SourceDirectHitRate;
+        public long    OverHeal;
     }
 
     private sealed class SimulatedDamageState : Appliable
@@ -270,7 +271,12 @@ public sealed class ActEngine
 
     // ── ActionEffect (ParseStrategyActionEffect.Parse) ────────────────────────
     /// <summary>One ACT line-21/22 equivalent: one action on one target.</summary>
-    public void OnActionEffect(DateTime ts, uint sourceId, uint actionId, uint targetId, int targetIndex,
+    /// <summary>One heal as ACT credits it (ParseStrategyActionEffect.ReportActionEffect):
+    /// the source after proc / "Unknown" re-attribution, the target, the full amount
+    /// (ACT's "Healed" includes overheal) and ACT's overheal figure.</summary>
+    public readonly record struct HealCredit(uint SourceId, bool Unknown, uint TargetId, long Amount, long Overheal, bool Crit);
+
+    public List<HealCredit> OnActionEffect(DateTime ts, uint sourceId, uint actionId, uint targetId, int targetIndex,
                                Entry[] effects, uint targetHp, uint targetMaxHp, uint sourceHp, uint sourceMaxHp)
     {
         var ae = new ActionEffect
@@ -279,11 +285,21 @@ public sealed class ActEngine
             TargetIndex = targetIndex, Effects = effects, Definition = _defs.Action(actionId),
             TargetCurrentHp = targetHp, TargetMaxHp = targetMaxHp, SourceCurrentHp = sourceHp, SourceMaxHp = sourceMaxHp,
         };
+        // ACT runs every strategy for one entry before the next entry; the heal
+        // rules look at the other heal entries' state as it is at that moment.
+        var healHits = effects.Where(e => e.IsHeal).Select(e => new HitEntry(e)).ToList();
         foreach (var e in effects)
         {
             if (e.IsDamage)    ApplyDamageStrategies(ae, new HitEntry(e));
-            else if (e.IsHeal) ApplyHealStrategies(ae, new HitEntry(e));
+            else if (e.IsHeal) ApplyHealStrategies(ae, healHits.First(x => ReferenceEquals(x.E, e)), healHits);
         }
+        var credits = new List<HealCredit>(healHits.Count);
+        foreach (var h in healHits)
+            credits.Add(new HealCredit(
+                h.ProcSourceId != 0 ? h.ProcSourceId : ae.SourceId,
+                h.ProcActionName == "Unknown",
+                h.ProcTargetId != 0 ? h.ProcTargetId : (h.E.IsSourceEntry ? ae.SourceId : ae.TargetId),
+                h.E.Amount, h.OverHeal, h.E.IsCritical));
         // Remember every status this action applied, so the status poll can treat
         // the next sighting as a real (re)application — ACT gets an explicit packet.
         foreach (var e in effects)
@@ -293,6 +309,7 @@ public sealed class ActEngine
         }
         Find(sourceId)?.ActionEffects.Add(ae);
         if (targetId != sourceId) Find(targetId)?.ActionEffects.Add(ae);
+        return credits;
     }
 
     private void ApplyDamageStrategies(ActionEffect ae, HitEntry h)
@@ -391,7 +408,7 @@ public sealed class ActEngine
         }
     }
 
-    private void ApplyHealStrategies(ActionEffect ae, HitEntry h)
+    private void ApplyHealStrategies(ActionEffect ae, HitEntry h, List<HitEntry> healHits)
     {
         var source = Find(ae.SourceId);
         var target = Find(ae.TargetId);
@@ -412,6 +429,17 @@ public sealed class ActEngine
                     if (st.Timestamp.AddSeconds(st.Duration + 1.0) > ae.Timestamp)
                     { h.ProcActionName = _statusName(st.StatusId); h.ProcSourceId = st.SourceId; h.ProcTargetId = ae.TargetId; }
             }
+        }
+
+        // Order 1 — OverHeals. Measured against the ActionEffect's TARGET unless a
+        // proc re-targeted the heal at the caster — so a self-heal riding on an
+        // attack (Brutal Shell, Holy Spirit) is compared with the enemy's HP and
+        // shows little overheal in ACT. Kept as ACT does it.
+        {
+            uint missing = ae.TargetCurrentHp <= ae.TargetMaxHp ? ae.TargetMaxHp - ae.TargetCurrentHp : 0u;
+            if (h.ProcTargetId != 0 && h.ProcTargetId == ae.SourceId)
+                missing = ae.SourceCurrentHp <= ae.SourceMaxHp ? ae.SourceMaxHp - ae.SourceCurrentHp : 0u;
+            h.OverHeal = h.E.Amount >= missing ? h.E.Amount - missing : 0;
         }
 
         // Order 2 — ApplyStatusEffectsHeal, CriticalHitHeal, PaladinClemencyHeal
@@ -454,6 +482,19 @@ public sealed class ActEngine
             var t = source.Tracking;
             t.HealPotencyHistoryIndex = t.HealPotencyHistoryIndex >= t.HealPotencyHistory.Length - 1 ? 0 : t.HealPotencyHistoryIndex + 1;
             t.HealPotencyHistory[t.HealPotencyHistoryIndex] = h.AppliedPotencyMultiplier;
+        }
+
+        // Order 4 — UnknownProcHeal: a heal entry beyond the action's own (and not
+        // claimed by a proc) is credited to ACT's "Unknown" combatant.
+        if (ae.Definition != null && (h.ProcSourceId == 0 || h.ProcTargetId == 0))
+        {
+            var unclaimed = healHits.Where(x => x.ProcSourceId == 0 && x.ProcTargetId == 0).ToList();
+            if (unclaimed.IndexOf(h) >= (ae.Definition.IsHeal ? 1 : 0))
+            {
+                h.ProcActionName = "Unknown";
+                h.ProcSourceId   = ae.SourceId;
+                h.ProcTargetId   = h.E.IsSourceEntry ? ae.SourceId : ae.TargetId;
+            }
         }
     }
 

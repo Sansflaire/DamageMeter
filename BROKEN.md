@@ -544,3 +544,26 @@ so *when ACT starts and resets those histories* is part of the algorithm. I neve
   destroyed, by which events. Grep the original for every `Reset`/`Clear` and map each trigger.
 - **Run `tools/ActReplay` against every saved ACT log before shipping any ACT-mode change.**
   It caught the wrong fix in seconds.
+
+---
+
+## 20. Called ACT mode "matching ACT" for a day without ever comparing healing
+
+**Date:** 2026-12-05. Sansflaire asked "have you compared healing at all?" — no.
+
+**What:** Every comparison since 0.3.0 was damage. A first healing check on the Recollection trial
+found: ACT's "Healed" (and HPS) **include overheal** while ours is effective healing; ACT measures a
+self-heal riding on an attack (Brutal Shell, Holy Spirit) against the **enemy's** HP, so its
+overheal % is far lower (GNB 22% vs our 95%); and ACT re-credits heal procs (Bloodwhetting & co.)
+or dumps unclaimed extra heal entries into an **"Unknown"** combatant. ACT-compatible mode showed
+none of this.
+
+**Why:** I scoped "match ACT" to the column I happened to be debugging, and reported progress as if
+it covered the meter.
+
+**Rule going forward:**
+- **A parity claim names its columns.** `tools/act_compare.py` now prints damage, DPS, healed, HPS,
+  overheal %, damage taken and deaths, in both views, every time.
+- ACT-compatible mode now records healing exactly as ACT does — the engine returns ACT's heal
+  attribution (ProcHeal, Clemency, UnknownProcHeal) and overheal (OverHeals) for every heal, and
+  "Healing Done"/HPS in that view include overheal like ACT's.

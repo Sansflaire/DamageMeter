@@ -38,6 +38,8 @@ Settings → Accuracy. When several DoTs sit on one target, the server sends the
 - **DamageMeter** (default) splits the real number between them, so the totals are exactly what the server dealt.
 - **ACT-compatible** uses ACT's own per-DoT estimate (a port of the ACT FFXIV plugin's maths and data), so your numbers match ACT, the raiding standard.
 
+In ACT-compatible mode healing also follows ACT: "Healing Done" and HPS include overheal (as ACT's Healed column does), with ACT's overheal and heal-proc rules.
+
 Both are recorded for every fight, so switching also changes how past fights read.
 
 ### Breakdown Popup
