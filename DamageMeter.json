@@ -2,7 +2,7 @@
   "Author": "Sansflaire",
   "Name": "Damage Meter",
   "InternalName": "DamageMeter",
-  "AssemblyVersion": "0.4.6.0",
+  "AssemblyVersion": "0.4.7.0",
   "Description": "Tracks damage dealt, healing done, DPS, HPS, overhealing, damage taken, and more in real time for you and your party. Stores up to 20 recent combat sessions automatically, with manual save slots for encounters you want to keep. Fully configurable display, bar colors, and window styles.",
   "ApplicableVersion": "any",
   "RepoUrl": "https://github.com/Sansflaire/DamageMeter",

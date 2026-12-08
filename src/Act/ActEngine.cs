@@ -860,7 +860,7 @@ public sealed class ActEngine
         if (status.StatusId == StatusId.BladeOfValor && (status.ActionEffect?.TargetIndex ?? 0) > 0) sim.CalculatedPotency /= 2.0;
 
         ApplyStatusEffects(status.Timestamp, source, target, sim, actionId);
-        CalculateAmount(sim, source);
+        if (!CalculateAmount(sim, source)) return;
         CalculateCritDh(sim, status.Timestamp, source, target);
         target.SimulatedDamage.Add(sim);
         SimulationCreated?.Invoke(new SimulationTrace(status.Timestamp, sim.SourceId, sim.TargetId, sim.StatusId, actionId,
@@ -868,12 +868,12 @@ public sealed class ActEngine
             sim.SimulatedAmount, sim.CalculatedCritRate, sim.CalculatedDirectHitRate, sim.AppliedStatusEffects.Trim()));
     }
 
-    private static void CalculateAmount(SimulatedDamageState s, CombatantState source)
+    private static bool CalculateAmount(SimulatedDamageState s, CombatantState source)
     {
         s.AppliedPotencyMultiplier = (s.IsHeal ? source.Tracking.HealPotency : source.Tracking.DamagePotency).GetValueOrDefault();
         if (s.AppliedPotencyMultiplier == 0.0)
             s.AppliedPotencyMultiplier = (s.IsHeal ? source.Tracking.DamagePotency : source.Tracking.HealPotency) ?? 1.0;
-        if (s.CalculatedPotency <= 0.0) return;
+        if (s.CalculatedPotency <= 0.0) return true;
 
         var num = (uint)(s.CalculatedPotency * s.CalculatedPotencyMultiplier * s.AppliedPotencyMultiplier);
         if (!s.AmountLowByte.HasValue || num < s.AmountLowByte.Value)
@@ -884,10 +884,14 @@ public sealed class ActEngine
         {
             // The status-apply packet carries the low byte of the real snapshotted
             // tick; keep it and round the estimate to the nearest matching value.
-            var high = (byte)Math.Round(((decimal)num - s.AmountLowByte.Value) / 256m);
-            s.SimulatedAmount = (uint)((high << 8) + s.AmountLowByte.Value);
+            // ACT casts this to a byte, which throws for estimates past ~65,500 and
+            // leaves the status with no estimate. Do the same without the exception.
+            var high = Math.Round(((decimal)num - s.AmountLowByte.Value) / 256m);
+            if (high > byte.MaxValue) return false;
+            s.SimulatedAmount = (uint)(((byte)high << 8) + s.AmountLowByte.Value);
         }
         if (s.SimulatedAmount > 4096) s.SimulatedAmount += 256u;
+        return true;
     }
 
     private void CalculateCritDh(SimulatedDamageState s, DateTime ts, CombatantState source, CombatantState target)

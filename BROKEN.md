@@ -567,3 +567,26 @@ it covered the meter.
 - ACT-compatible mode now records healing exactly as ACT does — the engine returns ACT's heal
   attribution (ProcHeal, Clemency, UnknownProcHeal) and overheal (OverHeals) for every heal, and
   "Healing Done"/HPS in that view include overheal like ACT's.
+
+---
+
+## 21. Ported ACT's `(byte)` cast on a decimal — it throws, and the throw aborted the whole status poll
+
+**Date:** shipped 2026-12-04 (0.4.0), seen 2026-12-08 in Windurst: The Third Walk (0.4.7).
+
+**What:** `[ERR] DamageMeter: ACT engine error — Value was either too large or too small for an
+unsigned byte.` once mid-fight. `ActEngine.CalculateAmount` rounds a DoT/HoT estimate to the real
+tick's low byte with `(byte)Math.Round(decimal)`. A decimal → byte cast is *always* checked, so any
+estimate above ~65,500 throws. It escaped `EndPoll`, so every other estimate queued that frame was
+skipped too, and the log showed an ERR.
+
+**Why:** I copied the line from ACT's decompiled `DoTSimulator.CalculateAmount` verbatim. ACT has the
+same bug; its outcome is "this status gets no estimate". I ported the expression without asking what
+it does on out-of-range input — and in our engine the blast radius was larger than in ACT's.
+
+**Rule going forward:**
+- **Decimal → integer casts throw in C# even in an unchecked context.** When porting a cast, check its
+  range against the inputs, and reproduce the *outcome* the original has on overflow without letting
+  an exception escape a per-frame loop.
+- The fix keeps ACT's result (status left without an estimate) by returning early; inputs that never
+  overflowed behave exactly as before, so ACT-mode parity is unchanged.
