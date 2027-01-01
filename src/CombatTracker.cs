@@ -382,7 +382,7 @@ public sealed class CombatTracker : IDisposable
         var localInCombat = _condition[ConditionFlag.InCombat];
 
         try { UpdateAct(now, localInCombat); }
-        catch (Exception ex) { _log.Error($"DamageMeter: ACT engine error — {ex.Message}"); }
+        catch (Exception ex) { LogActError("ACT engine error", ex); }
 
         if (localInCombat && ActiveSession == null && !IsLoading())
             StartSession();
@@ -1099,11 +1099,24 @@ public sealed class CombatTracker : IDisposable
             foreach (var obj in _objectTable)
             {
                 if (obj is not IBattleChara bc || bc.EntityId == 0 || bc.EntityId == NoOwnerSentinel) continue;
-                _act.Observe(bc.EntityId, bc.Level, bc.ClassJob.RowId, now);
-                _act.SyncStatuses(bc.EntityId, StatusTuples(bc), now);
+                // One bad character must not cost everyone else their statuses this frame.
+                try
+                {
+                    _act.Observe(bc.EntityId, bc.Level, bc.ClassJob.RowId, now);
+                    _act.SyncStatuses(bc.EntityId, StatusTuples(bc), now);
+                }
+                catch (Exception ex)
+                {
+                    LogActError($"ACT status poll error on {bc.EntityId:X8} (job {bc.ClassJob.RowId}, statuses "
+                        + string.Join(",", StatusTuples(bc).Select(s => $"{s.Item1}/{s.Item2:X}")) + ")", ex);
+                }
             }
         }
-        finally { _act.EndPoll(); }
+        finally
+        {
+            try { _act.EndPoll(); }
+            catch (Exception ex) { LogActError("ACT end-of-poll error", ex); }
+        }
 
         if (_actTickQueue.Count > 0)
         {
@@ -1125,6 +1138,26 @@ public sealed class CombatTracker : IDisposable
             _nextActDebugMs = nowMs + 1000;
             _actDebugJson = BuildActDebugJson();
         }
+    }
+
+    // The ACT engine runs up to every frame: the first occurrence of an error is logged
+    // with its stack trace, repeats of the same error at most once a minute with a count.
+    private readonly Dictionary<string, (long NextLogMs, int Suppressed)> _actErrors = new();
+
+    private void LogActError(string where, Exception ex)
+    {
+        var key = where.Split(" on ")[0] + "|" + ex.GetType().Name + "|" + ex.StackTrace?.Split('\n')[0];
+        var nowMs = Environment.TickCount64;
+        if (_actErrors.TryGetValue(key, out var seen))
+        {
+            if (nowMs < seen.NextLogMs) { _actErrors[key] = (seen.NextLogMs, seen.Suppressed + 1); return; }
+            _log.Error($"DamageMeter: {where} — {ex.Message} (repeated {seen.Suppressed + 1}× in the last minute)");
+        }
+        else
+        {
+            _log.Error($"DamageMeter: {where} — {ex}");
+        }
+        _actErrors[key] = (nowMs + 60_000, 0);
     }
 
     // ACT-mode per-player tracking survives plugin reloads (ActEngine.ExportTracking),

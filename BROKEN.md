@@ -590,3 +590,21 @@ it does on out-of-range input — and in our engine the blast radius was larger 
   an exception escape a per-frame loop.
 - The fix keeps ACT's result (status left without an estimate) by returning early; inputs that never
   overflowed behave exactly as before, so ACT-mode parity is unchanged.
+
+---
+
+## 22. The ACT-engine catch logged only `ex.Message` — two errors in a row had no stack trace
+
+**Date:** 2026-12-31 (0.4.8). A `NullReferenceException` burst (9 errors, 250 ms apart, 19:55:35–37)
+while a nearby player ("Flaire Elise") was loading in Limsa. Same story as #21 on 2026-12-08: the log
+said *what* failed, never *where*.
+
+**Why:** `OnFrameworkUpdate` caught everything from `UpdateAct` and logged `ex.Message`. One bad
+character also aborted the whole frame's status poll for everyone, and a persistent fault would have
+logged 4× a second forever.
+
+**Rule going forward:**
+- **A catch-all around per-frame work logs the full exception (`{ex}`) the first time, then throttles**
+  (`LogActError`: stack once, repeats once a minute with a count).
+- **Isolate per-item work inside a per-frame loop** — the status poll now catches per character and
+  logs the entity, job and status list, so one half-spawned character can't cost the others their frame.
